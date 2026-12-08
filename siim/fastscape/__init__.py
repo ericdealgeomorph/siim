@@ -58,11 +58,12 @@ from .processes import (
     GlacialSPLModeB,
     GlacialSPLModeC,        # mode B + sub-grid carve, citizen semantics
     GlacialSurfaceToErode,
+    GlacialHillslopeDiffusion,  # the same on the post-uplift bed (mode B/C)
     HillslopeDiffusion,     # in-house ADI hillslope diffuser (numerics_backend='inhouse')
     InitialTopography,      # initial surface + tie-breaking noise (fixed edges kept clean)
     MfdFlowRouter,          # multiple-flow-direction router
     SedimentTracker,
-    TrunkSurfaceToErode,    # fabricated trunk-surface routing (the mode-C standard)
+    TrunkSurfaceToErode,    # fabricated trunk-surface routing (opt-in; deprecated)
     _MfdTrunkSurfaceToErode,  # its MFD-dip-default variant (routing='mfd')
 )
 from .forcing import PlateauSurface, WaveUplift
@@ -116,6 +117,7 @@ __all__ = [
     # the rest of what glacial_processes wires in
     "D8FlowRouter",
     "GlacialBlockUplift",
+    "GlacialHillslopeDiffusion",
     "HillslopeDiffusion",
     "InitialTopography",
     # generic fastscape forcing processes (reusable in any fastscape model)
@@ -145,9 +147,9 @@ def glacial_processes(*, mode='B', carve=None, routing='single',
     this function; the default in-house driver consumes the same shared law
     records and numerical kernels without xsimlab.
 
-    Every flag defaults off, except that mode C (``mode='C'``, or ``mode='B'``
+    Every flag defaults off; mode C (``mode='C'``, or ``mode='B'``
     with ``carve=True``) resolves ``trunk_surface`` to the mode-C standard
-    exactly as :class:`siim.siim2d.siim` does
+    (off since 0.11.0) exactly as :class:`siim.siim2d.siim` does
     (:func:`siim.constants.mode_c_standard`), so ``glacial_model(mode='C')``
     equals siim2d mode C run with ``inner_passes=1, inner_relax=1.0`` (undamped).
     siim2d's default damping (``inner_damping='adaptive'``) and its
@@ -177,8 +179,9 @@ def glacial_processes(*, mode='B', carve=None, routing='single',
         :class:`TrunkSurfaceToErode`, whose V builds the router graph alone
         (FIREWALL: see ``siim._core.driver``), so flow converges onto the
         centerline (the centerline's raw flux is then the full cross-section).
-        ``None`` (default) resolves to the mode-C standard: on for mode C, off
-        for plain mode B. An explicit ``True`` / ``False`` wins. Ignored for
+        ``None`` (default) resolves to the mode-C standard: off in every mode
+        since 0.11.0 (deprecated; to be removed). An explicit ``True`` /
+        ``False`` wins. Ignored for
         ``mode='A'``. The default of the dip input ``surf2erode__trunk_dip_k``
         follows ``routing`` (see :func:`siim._core.router.resolve_trunk_dip_k`);
         an explicit value wins.
@@ -290,6 +293,8 @@ def glacial_processes(*, mode='B', carve=None, routing='single',
         # it carves: ModeC = citizen + sub-grid carve, ModeB = citizen alone.
         # Both route on the reconstructed ice surface zb + hc*H.
         overrides['glacial_spl'] = GlacialSPLModeC if carve else GlacialSPLModeB
+        # Hillslope diffusion acts on the post-uplift bed, not the ice surface.
+        overrides['diffusion'] = GlacialHillslopeDiffusion
         # Routing surface: the fabricated trunk surface (flow converges to the
         # centerline; under MFD the variant with the MFD dip default) or the
         # plain reconstructed ice surface zb + hc*H.

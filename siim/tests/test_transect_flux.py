@@ -9,11 +9,15 @@ so the crossing geometry is known exactly:
   ramp at the transect ends sums to exactly 2R on integer-spaced links);
 * a uniform diagonal sheet sees Q*alpha_g*H/(dx/sqrt2) to a few percent;
 * the min rule keeps thin flanks from borrowing a trunk's discharge;
-* looped seams are invariant; the default ``'cell'`` is bit-for-bit.
+* looped seams are invariant; the default ``'cell'`` is bit-for-bit;
+* the kernel is the plain per-link loop bit for bit, across a looped seam
+  whose spacing rounds included.
 """
+import math
 import os
 import sys
 
+import numba
 import numpy as np
 import pytest
 
@@ -21,7 +25,9 @@ _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from siim._core.step import route_d8, transect_flux
+from siim.constants import MFD_GAMMA_FLOOR
+from siim._core.routing import _recv_mean_direction
+from siim._core.step import route_d8, route_mfd, transect_flux
 from siim.siim2d import siim as siim2d
 
 ALPHA_G = 5.0
@@ -140,6 +146,125 @@ def test_looped_seam_invariance():
     Qt = _run(Q, H, z, boundary_status=bs)
     expect = 1e5 * ALPHA_G * 200.0 / DX
     assert np.allclose(Qt[:, 1:-1], expect, rtol=1e-12)
+
+
+@numba.njit
+def _plain_transect(Q, H, rec, wts, nb, ny, nx, dx, dy, alpha_g, wrap_y, wrap_x, min_rule):
+    """The transect flux as the plain loop: every cell of the bounding box, every
+    link's vector from its node indices, ``(rx - jx)*dx`` then -/+ ``Lx`` across
+    a looped seam (the oracle)."""
+    w = dx if dx < dy else dy
+    eps = 0.25 * w
+    ldiag = math.sqrt(dx * dx + dy * dy)
+    Lx = nx * dx
+    Ly = ny * dy
+    Qt = np.empty(ny * nx)
+    for i in range(ny * nx):
+        Qi = Q[i]
+        if Qi <= 0.0:
+            Qt[i] = 0.0
+            continue
+        iy = i // nx
+        ix = i - iy * nx
+        fx, fy, fn = _recv_mean_direction(i, rec, wts, nb, ny, nx, dx, dy, wrap_y, wrap_x)
+        if fn < MFD_GAMMA_FLOOR:
+            Qt[i] = Qi
+            continue
+        fx /= fn
+        fy /= fn
+        tx = -fy
+        ty = fx
+        reach = 0.5 * alpha_g * H[i] + 0.5 * w
+        bx = int(math.ceil((reach + 2.0 * ldiag) / dx))
+        by = int(math.ceil((reach + 2.0 * ldiag) / dy))
+        acc = 0.0
+        for oy in range(-by, by + 1):
+            py = oy * dy
+            jy = iy + oy
+            if jy < 0 or jy >= ny:
+                if not wrap_y:
+                    continue
+                jy = jy % ny
+            for ox in range(-bx, bx + 1):
+                jx = ix + ox
+                if jx < 0 or jx >= nx:
+                    if not wrap_x:
+                        continue
+                    jx = jx % nx
+                j = jy * nx + jx
+                Qj = Q[j]
+                if Qj <= 0.0:
+                    continue
+                px = ox * dx
+                sj = px * fx + py * fy - eps
+                if sj >= 0.0:
+                    continue
+                if min_rule and j != i and Qj > Qi:
+                    Qj = Qi
+                for k in range(nb[j]):
+                    r = rec[j, k]
+                    if r == j:
+                        continue
+                    ry = r // nx
+                    rx = r - ry * nx
+                    rdx = (rx - jx) * dx
+                    rdy = (ry - jy) * dy
+                    if wrap_x:
+                        if rdx > 0.5 * Lx:
+                            rdx -= Lx
+                        elif rdx < -0.5 * Lx:
+                            rdx += Lx
+                    if wrap_y:
+                        if rdy > 0.5 * Ly:
+                            rdy -= Ly
+                        elif rdy < -0.5 * Ly:
+                            rdy += Ly
+                    sr = (px + rdx) * fx + (py + rdy) * fy - eps
+                    if sr < 0.0:
+                        continue
+                    f = sj / (sj - sr)
+                    t = (px + f * rdx) * tx + (py + f * rdy) * ty
+                    at = -t if t < 0.0 else t
+                    if at >= reach:
+                        continue
+                    om = (reach - at) / w
+                    if om > 1.0:
+                        om = 1.0
+                    acc += om * Qj * wts[j, k]
+        Qt[i] = Qi if acc < Qi else acc
+    return Qt
+
+
+@pytest.mark.pin
+@pytest.mark.parametrize("router", ['d8', 'mfd'])
+@pytest.mark.parametrize("bs", [['fixed_value', 'fixed_value', 'looped', 'looped'],
+                                ['looped', 'looped', 'fixed_value', 'fixed_value']],
+                         ids=['looped-y', 'looped-x'])
+def test_kernel_is_the_plain_loop_across_a_rounding_seam(bs, router):
+    """The kernel reads a link's vector from a direction table and skips the
+    links and cells that cannot reach the line; it equals the plain loop bit
+    for bit. On a looped axis whose spacing rounds (31 x 31 over 20 km: dx =
+    2e4/30) a link across the seam is ``(rx - jx)*dx -/+ Lx``, which is not
+    +/-dx, so such a link keeps that arithmetic (the CI battery's grid)."""
+    n = 31
+    dx = 2e4 / (n - 1)
+    assert (0 - (n - 1)) * dx + n * dx != dx            # the seam vector rounds
+    rng = np.random.default_rng(5)
+    jj, ii = np.meshgrid(np.arange(n), np.arange(n), indexing='ij')
+    z = 1500.0 - 3.0 * ii - 2.0 * jj + 30.0 * rng.random((n, n))
+    if router == 'd8':
+        rec, w, _, nb, _, _ = route_d8(z, z.shape, dx, dx, bs)
+        rec, w = rec.reshape(-1, 1), w.reshape(-1, 1)
+    else:
+        rec, w, _, nb, _, _ = route_mfd(z, z.shape, dx, dx, bs)
+    wrap_y, wrap_x = bs[2] == 'looped', bs[0] == 'looped'
+    Q = np.where(rng.random(n * n) < 0.15, 0.0, 1e6 * rng.random(n * n))
+    H = 20.0 + 280.0 * rng.random(n * n)
+    for min_rule in (False, True):
+        got = transect_flux(Q, H, rec, w, nb, (n, n), dx, dx, ALPHA_G, wrap_y, wrap_x,
+                            min_rule=min_rule).ravel()
+        want = _plain_transect(Q, H, rec, w, nb, n, n, dx, dx, ALPHA_G, wrap_y, wrap_x, min_rule)
+        assert np.array_equal(got, want), int((got != want).sum())
 
 
 # ---------------------------------------------------------------------------

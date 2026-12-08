@@ -14,6 +14,9 @@ the retired fortran ``FortranRouter`` counterpart followed the same protocol.
 :mod:`siim.constants`, so the standalone driver stays framework-free. See
 ``docs/guides/concepts.md`` for the public routing overview.
 """
+import numbers
+from types import SimpleNamespace
+
 import numpy as np
 
 from .. import constants as _constants
@@ -159,7 +162,7 @@ def check_inner_loop_config(inner_passes, inner_relax, *, mode=None):
 
 def check_routing_filter_config(routing_filter_factor, *, mode=None,
                                 trunk_surface=None, dx=None, dy=None,
-                                regime_switch=False):
+                                regime_switch=False, overtopping_router=False):
     """Validate the routing-surface spatial filter factor and return it as a
     float. Sibling of :func:`check_inner_loop_config`, single-sourced for the
     same reason; an argument left ``None`` is not checked.
@@ -170,7 +173,10 @@ def check_routing_filter_config(routing_filter_factor, *, mode=None,
     trunk surface is the opposite-regime routing-surface device and the two are
     never combined; mode D's valley <-> sheet map fades each where the other
     applies — ``constants.HC_SHEET``),
-    and square cells (the window is sized in cells from dx alone). Windows wrap
+    ``overtopping_router`` off (both decide where ice leaves the bed for the
+    surface: filtering the overtopping surface would smear the gate's valley
+    cells across the divides it holds), and square cells (the window is sized
+    in cells from dx alone). Windows wrap
     on looped axes, so filtering commutes with a seam shift
     (``docs/dev/sheet_knobs_plan_review_astra.md`` §(c))."""
     f = float(routing_filter_factor)
@@ -191,9 +197,77 @@ def check_routing_filter_config(routing_filter_factor, *, mode=None,
             "mode='D', which fades each device where the other applies): the "
             "fabricated trunk surface is the other routing-surface device, "
             "built for the opposite (valley) regime.")
+    if overtopping_router:
+        raise ValueError(
+            "routing_filter_factor > 0 requires overtopping_router=False: both "
+            "decide where ice leaves the bed for the surface. Set "
+            "routing_filter_factor=0 to use overtopping_router (mode D's "
+            f"default is {_constants.MODE_D_ROUTING_FILTER_FACTOR:g}).")
     _require_square("routing_filter_factor > 0", dx, dy,
                     "the filter window is sized in cells from dx alone")
     return f
+
+
+def check_overtopping_config(on, sigma=None, sigma_sheet=None, radius=None,
+                             band=None, *, mode, trunk_surface, dx, dy, ny, nx):
+    """Validate the overtopping-gated router's switch and knobs
+    (``constants.OVERTOPPING_*``; ``None`` = the default) and resolve them on
+    the ``ny`` x ``nx`` grid of cell size ``dx``: a namespace of the lengths
+    ``sigma``, ``sigma_sheet`` and ``radius`` (m), each with its ``*_cells``,
+    and ``band``, or ``None`` when ``on`` is False (the knobs must then be
+    unset). ``mode`` arrives normalised ('C' and 'D' as 'B')."""
+    if not isinstance(on, (bool, np.bool_)):
+        raise ValueError(f"overtopping_router must be True or False, got {on!r}")
+    knobs = dict(overtopping_sigma=sigma, overtopping_sigma_sheet=sigma_sheet,
+                 overtopping_radius=radius, overtopping_band=band)
+    if not on:
+        stray = [k for k, v in knobs.items() if v is not None]
+        if stray:
+            raise ValueError(f"{', '.join(stray)} set with overtopping_router=False: "
+                             "they are the overtopping router's knobs.")
+        return None
+    if mode != 'B':
+        raise ValueError("overtopping_router=True requires mode 'B', 'C' or 'D' "
+                         f"(mode 'A' routes on its own surface), got mode={mode!r}.")
+    if trunk_surface:
+        raise ValueError("overtopping_router=True requires trunk_surface=False: "
+                         "both build the router's surface, and the overtopping "
+                         "surface would replace the fabricated V.")
+    _require_square("overtopping_router=True", dx, dy,
+                    "its lengths are taken in cells of dx")
+
+    def real(name, value, lo, inclusive):
+        if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Real):
+            raise ValueError(f"{name} must be a real number, got {value!r}")
+        _constants.check_range(name, value, lo, inclusive=inclusive)
+        return float(value)
+
+    sigma = (max(_constants.OVERTOPPING_SIGMA_LENGTH,
+                 _constants.OVERTOPPING_SIGMA_MIN_CELLS * dx)
+             if sigma is None else real('overtopping_sigma', sigma, 0.0, False))
+    sheet = (sigma if sigma_sheet is None
+             else real('overtopping_sigma_sheet', sigma_sheet, 0.0, True))
+    # a Gaussian whose kernel (truncate*sigma) outreaches the whole grid is
+    # refused: it costs that reach per cell and blurs the grid flat
+    reach = max(ny, nx) * dx / _constants.OVERTOPPING_TRUNCATE
+    for name, value in (('overtopping_sigma', sigma), ('overtopping_sigma_sheet', sheet)):
+        if value > reach:
+            raise ValueError(
+                f"{name} = {value:g} m: its kernel ({_constants.OVERTOPPING_TRUNCATE:g} "
+                f"sigma) is wider than the grid; at most {reach:g} m here.")
+    radius = (_constants.OVERTOPPING_RADIUS if radius is None
+              else real('overtopping_radius', radius, 0.0, False))
+    band = _constants.OVERTOPPING_BAND if band is None else band
+    if isinstance(band, (str, bytes)) or np.ndim(band) != 1 or len(band) != 2:
+        raise ValueError(f"overtopping_band must be a pair (lo, hi), got {band!r}")
+    lo = real('overtopping_band lo', band[0], 0.0, True)
+    hi = real('overtopping_band hi', band[1], lo, False)
+    # every cell is within ny + nx one-cell steps of every other, so a closing
+    # that wide is the bed's maximum everywhere: a wider radius changes nothing
+    radius_cells = min(max(1, int(round(radius / dx))), ny + nx)
+    return SimpleNamespace(sigma=sigma, sigma_cells=sigma / dx,
+                           sigma_sheet=sheet, sigma_sheet_cells=sheet / dx,
+                           radius=radius, radius_cells=radius_cells, band=(lo, hi))
 
 
 class RoutingArrays:
@@ -203,8 +277,8 @@ class RoutingArrays:
     ``(n, 8)`` MFD),
     ``nb_receivers``, ``weights``, ``lengths``, and the diagnostic ``basin``
     ``(ny, nx)`` int — handed over either as the array or as a zero-argument
-    callable run on the first read (the multi-receiver routers' D8 labelling
-    pass, which the driver reads only on the steps a frame saves). The duck type
+    callable run on the first read (the in-house routers' D8 labelling pass,
+    which the driver reads only on the steps a frame saves). The duck type
     any routing backend hands the driver (the router-contract seam)."""
 
     __slots__ = ("stack", "receivers", "nb_receivers", "weights", "lengths",
@@ -268,7 +342,8 @@ class InhouseRouter:
         if self.routing == 'single':
             (receivers, weights, lengths, nb_receivers,
              stack, basin) = route_d8(
-                elevation, self.shape, self.dx, self.dy, self.border_status)
+                elevation, self.shape, self.dx, self.dy, self.border_status,
+                lazy_basin=True)
         elif self.routing == 'mfd':
             (receivers, weights, lengths, nb_receivers,
              stack, basin) = route_mfd(

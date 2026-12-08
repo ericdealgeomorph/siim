@@ -211,7 +211,7 @@ class siim:
             "sliding_law": _constants.DEFAULT_SLIDING_LAW,    # "eff-exp", "power", or "coulomb"
             "ce": _constants.CE,     # glacial erosion coefficient for power/coulomb laws
             "tau_c": _constants.TAU_C,  # maximum shear stress (Pa) for coulomb law
-            "coulomb_clamp": _constants.COULOMB_CLAMP,  # minimum relative gap from the pole maintained by line-search bisection
+            "coulomb_clamp": _constants.COULOMB_CLAMP,  # minimum relative gap from the pole: the H solvers' bracket stops there
             "border_bed_uplift": None,  # mode B: uplift rate (m/yr) applied to the bed at
                                         # base-level outlets (net U - E under ice; recovery
                                         # toward the datum when ice-free). None (default) =
@@ -254,6 +254,13 @@ class siim:
             # step exact for the singular toe surface; False is the uncorrected
             # toe step, bit for bit. See siim1d.siim._toe_cells.
             "toe_slope_correction": _constants.TOE_SLOPE_CORRECTION,
+            # Solver warm starts (constants.WARM_START); False = the cold
+            # path, bit for bit.
+            "warm_start": _constants.WARM_START,
+            # The fluvial-only step (constants.FLUVIAL_ONLY): mode B with
+            # every ice pass skipped, for a run in which no ice forms; bit
+            # for bit the stock step there.
+            "fluvial_only": _constants.FLUVIAL_ONLY,
             # Centerline-to-mean depth ratio hc/H for surfaces built from
             # (zb, H) state: zs = zb + hc_over_H * H (the tracked bed is the
             # channel floor; H stays the mean depth driving flux/erosion).
@@ -559,6 +566,18 @@ class siim:
 
         self.toe_slope_correction = bool(params.toe_slope_correction)
         self.phi_toe = self._toe_phi()
+        if not isinstance(params.warm_start, (bool, np.bool_)):
+            raise ValueError(f"warm_start must be True or False, got {params.warm_start!r}")
+        self.warm_start = bool(params.warm_start)
+        if not isinstance(params.fluvial_only, (bool, np.bool_)):
+            raise ValueError(f"fluvial_only must be True or False, got {params.fluvial_only!r}")
+        self.fluvial_only = bool(params.fluvial_only)
+        if self.fluvial_only and not self._mode_B_active:
+            raise ValueError("fluvial_only needs mode='B'")
+        if self.fluvial_only and self.sliding_law == 'eff-exp' and not self.mu > 0:
+            # the eff-exp eroders erode glacially where Kg*Qg**mu > 0: at
+            # mu = 0 that is every node, ice or not
+            raise ValueError("fluvial_only needs mu > 0 under sliding_law='eff-exp'")
 
     @property
     def run_id(self):
@@ -765,7 +784,8 @@ class siim:
                     f"Mode B not implemented for sliding_law='{self.sliding_law}'.")
             law_code, p = self._glacial_params_and_code()
             _diag_walk(self.zb, self.Qg, self.H, law_code, p,
-                       self.dx, self.didx_l, self.didx_r, self.nx, *(toe or ()))
+                       self.dx, self.didx_l, self.didx_r, self.nx, *(toe or ()),
+                       warm_H=self.warm_start)
             self._diffuse_interior_1d(self.H, self.H_diffusivity)
             np.maximum(self.H, 0.0, out=self.H)
             zs = self.zb + self.hc_over_H * self.H
@@ -823,12 +843,15 @@ class siim:
                 # Coulomb H eq: H(H+Omega)^(1/5) = (Qg/(cg*S^3))^(1/5).
                 D = (self.Qg / (self.cg * ice_surface_slope**3)) ** 0.2
                 a = (rho_g_g * ice_surface_slope / self.tau_c) ** 3
+            # warm start: each node's H solve starts from its previous H
             if self.didx_l >= 0:
                 self.H[:self.didx_l+1] = _solve_ice_thickness_coulomb_vec(
-                    D[:self.didx_l+1], a[:self.didx_l+1], self.lambda_c, self.coulomb_clamp)
+                    D[:self.didx_l+1], a[:self.didx_l+1], self.lambda_c, self.coulomb_clamp,
+                    H0_arr=self.H[:self.didx_l+1] if self.warm_start else None)
             if self.didx_r < self.nx:
                 self.H[self.didx_r:] = _solve_ice_thickness_coulomb_vec(
-                    D[self.didx_r:], a[self.didx_r:], self.lambda_c, self.coulomb_clamp)
+                    D[self.didx_r:], a[self.didx_r:], self.lambda_c, self.coulomb_clamp,
+                    H0_arr=self.H[self.didx_r:] if self.warm_start else None)
 
         elif self.sliding_law == "eff-exp":
             # eff-exp H closed-form: H = (Qg/(cg*lambda_p^(3/2)*S^3))^(2/9)
@@ -949,12 +972,17 @@ class siim:
             A_const = (self.ce
                        * (self.cg ** 0.4 / self.alpha_g) ** self.ell
                        * self.dt / (self.dx ** t))
+            # warm start: the Newtons start from the previous step's erosion,
+            # z_o - E_prev*dt (self.erosion_rate still holds it here; zero on
+            # the first step, which is the cold start)
             _coulomb_erode(self.z, self.z_o, self.Qf, self.Qg,
                               Kf, A_const, self.m, self.nx, self.n,
                               self.ell, t, self.cg, self.rho_g * self.g,
                               self.tau_c, self.lambda_c, self.dx,
                               self.coulomb_clamp,
-                              self.didx_l, self.didx_r, *toe)
+                              self.didx_l, self.didx_r, *toe,
+                              E_prev=self.erosion_rate if self.warm_start else None,
+                              dt=self.dt, warm_H=self.warm_start)
 
         else:
             raise ValueError(f"Unknown sliding_law: '{self.sliding_law}'. "
@@ -1230,10 +1258,90 @@ class siim:
         # on the PRE-uplift bed — uplift is applied inside calculate_surface_evolution
         # below — whereas the 2D kernels receive the post-uplift bed. This is an
         # O(U*dt) per-step ordering difference (WON'T-FIX; sub-resolution).
+        if self.fluvial_only:
+            self._step_fluvial()
+            return
         self.locate_divide()
         self.calculate_ice_flux()
         self.calculate_ice_thickness()
         self.calculate_surface_evolution()
+
+    def _step_fluvial(self):
+        """The mode-B step of a run in which no ice forms (``fluvial_only``),
+        bit for bit the stock step there: the divide, the mass balance B and
+        the Hack water flux, uplift, the floored and lake-filled view, the
+        fluvial implicit walk, the delta to zb and the ice-free border
+        recovery. Skipped: the ice flux (0 while the mass balance is nowhere
+        positive, which this step checks), the thickness walk, H diffusion,
+        slopes and tau/ub (all 0 without ice), the flotation gate, the
+        zb + hc*H surfaces and the icy border budget. Raises ValueError where
+        the bed rises above zELA."""
+        self.locate_divide()
+        fj = self._forcing_idx
+        zELA = self.zELA_run[fj]
+        P_now = self.P_run[fj]
+        B_cap = P_now if self.cap_ice_accumulation else np.inf
+        self.B = np.minimum(self.beta * (self.z - zELA), B_cap)   # as _solve_ice_flux
+        if self._flux_head_elevation() > zELA:
+            raise ValueError(
+                f"fluvial_only: the profile (or its extrapolated head) rises above "
+                f"zELA = {zELA:g} m at step {self.tj}, "
+                "so ice could form; run without fluvial_only")
+        self.Qf = _water_flux_1d(self.x, P_now, self.k_h, self.d, self.xo_l,
+                                 self.xo_r, self.didx_l, self.didx_r, self.nx)
+        self.H[:] = 0.0                     # what the flux solve and the walk give
+        self.Qg[:] = 0.0                    # without a positive mass balance
+        bl = self.bl_run[fj]
+        if (self.right_bc == 'reflecting') & (self.left_bc == 'base_level'):
+            self.zb[1:] += self.U_matrix[1:, fj] * self.dt
+        elif (self.left_bc == 'reflecting') & (self.right_bc == 'base_level'):
+            self.zb[:-1] += self.U_matrix[:-1, fj] * self.dt
+        elif (self.right_bc == 'base_level') & (self.left_bc == 'base_level'):
+            self.zb[1:-1] += self.U_matrix[1:-1, fj] * self.dt
+        else:
+            raise ValueError("Boundary conditions not recognized for uplift calculation.")
+        np.copyto(self.z, self.zb)                      # zb + hc*0
+        if self.didx_l >= 0:
+            self.z[0] = max(self.z[0], bl)
+        if self.didx_r < self.nx:
+            self.z[self.nx - 1] = max(self.z[self.nx - 1], bl)
+        linear = self.sliding_law == "eff-exp" and self.nu == 1 and self.n == 1
+        Kf = (self.dt / self.dx) * self.Ko if linear else (self.dt / self.dx**self.n) * self.Ko
+        lake = None
+        if self.floating_termini:           # erode the lake-filled view
+            _lake_fill_1d(self.z, self.didx_l, self.didx_r, self.nx)
+        else:                               # erode the raw view, then freeze the lakes
+            lake = self.lake_fill_1d(self.z) > self.z + 1e-6
+        np.copyto(self.z_o, self.z)
+        _fluvial_erode_1d(self.z, self.z_o, self.Qf, Kf, self.m, self.nx, self.n,
+                          linear, self.didx_l, self.didx_r)
+        np.subtract(self.z_o, self.z, out=self.erosion_rate)
+        self.erosion_rate /= self.dt
+        if lake is not None and lake.any():
+            self.z[lake] = self.z_o[lake]
+            self.erosion_rate[lake] = 0.0
+        self.zb -= (self.z_o - self.z)
+        for b, active in ((0, self.didx_l >= 0), (self.nx - 1, self.didx_r < self.nx)):
+            if active and self.zb[b] < bl:
+                U_b = (self.U_matrix[b, fj] if self.border_bed_uplift is None
+                       else self.border_bed_uplift)
+                self.zb[b] = min(self.zb[b] + U_b * self.dt, bl)
+        np.copyto(self.z, self.zb)
+
+    def _flux_head_elevation(self):
+        """The highest elevation the flux solve (_solve_ice_flux) reads its
+        mass balance at: the profile's top and, on a one-sided profile, the
+        head extrapolated over xo from the divide node's slope (same
+        expressions). Below zELA, the ice flux is 0 everywhere."""
+        z, x = self.z, self.x
+        top = float(np.max(z))
+        if self.didx_r == self.nx and self.didx_l - 1 >= 0:      # left flank alone
+            S = (z[self.didx_l] - z[self.didx_l - 1]) / (x[self.didx_l - 1] - x[self.didx_l])
+            top = max(top, z[self.didx_l] + max(S, 0.0) * self.xo_l)
+        elif self.didx_l == -1 and self.didx_r + 1 < self.nx:   # right flank alone
+            S = (z[self.didx_r] - z[self.didx_r + 1]) / (x[self.didx_r] - x[self.didx_r + 1])
+            top = max(top, z[self.didx_r] + max(S, 0.0) * self.xo_r)
+        return top
 
     def step(self):
         """Run one time step. INTERNAL — driven by :meth:`run`, which advances
@@ -2024,11 +2132,13 @@ def _solve_ice_thickness_power_analytical_vec(D_arr, lambda_p):
 
 
 @numba.njit(cache=True)
-def _solve_ice_thickness_coulomb_vec(D_arr, a_arr, lambda_c, clamp):
+def _solve_ice_thickness_coulomb_vec(D_arr, a_arr, lambda_c, clamp, H0_arr=None):
+    """Per-node Coulomb H; ``H0_arr`` (None = cold) warm-starts each solve."""
     H = np.zeros_like(D_arr)
     for i in range(len(D_arr)):
         if D_arr[i] > 0.0 and a_arr[i] > 0.0:
-            H[i] = _solve_ice_thickness_coulomb(D_arr[i], a_arr[i], lambda_c, clamp)
+            H0 = H0_arr[i] if H0_arr is not None else np.nan
+            H[i] = _solve_ice_thickness_coulomb(D_arr[i], a_arr[i], lambda_c, clamp, H0=H0)
     return H
 
 # --- Fluvial erosion solver ---
@@ -2078,6 +2188,39 @@ def _toe_slope_nodes(zs, slope, nodes, didx_l, dx, cs, wx):
     for i in nodes:
         zr, c = _toe_receiver(zs, zs[i], i, 1 if i <= didx_l else -1, cs, wx)
         slope[i] = c * (zs[i] - zr) / dx
+
+
+@numba.njit(cache=True)
+def _water_flux_1d(x, P, k_h, d, xo_l, xo_r, didx_l, didx_r, nx):
+    """Qf of :func:`_solve_ice_flux`, alone (same expressions): the
+    fluvial-only step (siim._step_fluvial)."""
+    x_from_divide = np.zeros_like(x)
+    if didx_l >= 0:
+        x_from_divide[:didx_l+1] = x[:didx_l+1] - x[didx_l] + xo_l
+    if didx_r < nx:
+        x_from_divide[didx_r:] = x[didx_r] - x[didx_r:] + xo_r
+    return P * k_h * x_from_divide**d
+
+
+@numba.njit(cache=True)
+def _fluvial_erode_1d(z, zo, Qf, Kf, m, nx, n, linear, didx_l, didx_r):
+    """The fluvial branch (Qg = 0) of the 1D eroders below, alone: the
+    fluvial-only step (siim._step_fluvial). Keep it in step with them;
+    siim/tests/test_fluvial_only.py pins the identity."""
+    if didx_l >= 0:
+        for i in range(1, didx_l + 1):
+            Fi = Kf * Qf[i]**m
+            if linear:
+                z[i] = _linear_implicit(zo[i], z[i-1], Fi)
+            else:
+                z[i] = _solver_fluvial(zo[i], z[i-1], Fi, n)
+    if didx_r < nx:
+        for i in range(nx-2, didx_r - 1, -1):
+            Fi = Kf * Qf[i]**m
+            if linear:
+                z[i] = _linear_implicit(zo[i], z[i+1], Fi)
+            else:
+                z[i] = _solver_fluvial(zo[i], z[i+1], Fi, n)
 
 
 @numba.njit(cache=True)
@@ -2193,12 +2336,16 @@ def _power_erode(z, zo, Qf, Qg, H, Kf, Kg_prefactor, m, nx, n, t, lambda_p,
 @numba.njit(cache=True)
 def _coulomb_erode(z, zo, Qf, Qg, Kf, A_const, m, nx, n, ell, t,
                       cg, rho_g_g, tau_c, lambda_c, dx, clamp,
-                      didx_l, didx_r, cs=None, wx=None):
+                      didx_l, didx_r, cs=None, wx=None,
+                      E_prev=None, dt=0.0, warm_H=False):
     """
     Regularized Coulomb sliding law erosion.
     A_const = ce * (cg^(2/5)/alpha_g)^ell * dt / dx^t   (node-independent)
     Per-node Qg^(3*ell/5) and the (H, R)-dependent mass factor are applied inside.
     With kt now inside cg, no explicit kt factor enters here.
+    Warm starts (None/False = cold): ``E_prev`` (the previous step's erosion
+    rate, step ``dt``) starts each glacial Newton at ``zo - E_prev*dt``;
+    ``warm_H`` its inner H solves from the previous residual's.
     """
     exp_Q = 3.0 * ell / 5.0
     if didx_l >= 0:
@@ -2210,9 +2357,11 @@ def _coulomb_erode(z, zo, Qf, Qg, Kf, A_const, m, nx, n, ell, t,
                 if c != 1.0:   # slope c*(z - zr)/dx: cell length dx/c
                     A_pre *= c ** t
                     dx_i = dx / c
+                z0 = zo[i] - E_prev[i] * dt if E_prev is not None else np.nan
                 z[i] = _solver_glacial_coulomb(
                     zo[i], zr, Qg[i], A_pre, ell, t,
-                    cg, rho_g_g, tau_c, lambda_c, dx_i, clamp)
+                    cg, rho_g_g, tau_c, lambda_c, dx_i, clamp,
+                    z0=z0, warm_H=warm_H)
             else:
                 Fi = Kf * Qf[i] ** m
                 z[i] = _solver_fluvial(zo[i], z[i-1], Fi, n)
@@ -2225,9 +2374,11 @@ def _coulomb_erode(z, zo, Qf, Qg, Kf, A_const, m, nx, n, ell, t,
                 if c != 1.0:   # slope c*(z - zr)/dx: cell length dx/c
                     A_pre *= c ** t
                     dx_i = dx / c
+                z0 = zo[i] - E_prev[i] * dt if E_prev is not None else np.nan
                 z[i] = _solver_glacial_coulomb(
                     zo[i], zr, Qg[i], A_pre, ell, t,
-                    cg, rho_g_g, tau_c, lambda_c, dx_i, clamp)
+                    cg, rho_g_g, tau_c, lambda_c, dx_i, clamp,
+                    z0=z0, warm_H=warm_H)
             else:
                 Fi = Kf * Qf[i] ** m
                 z[i] = _solver_fluvial(zo[i], z[i+1], Fi, n)
@@ -2249,7 +2400,7 @@ def _coulomb_erode(z, zo, Qf, Qg, Kf, A_const, m, nx, n, ell, t,
 # eff-exp:  H * (H + a)^(2/3) = C            with C = (Q_g/(cg λ^1.5))^(2/9) dx^(2/3)
 # power:    H^4 (H^2 + λ^2) (H + a)^3 = K    with K = Q_g · dx^3 / cg
 # coulomb:  H^5 (H + a)^3 (H + λ_c/(1-φ^3)) = K  with φ = β·H·(H+a), β = ρg/(τ_c·dx),
-#           pole at φ=1 (τ = τ_c). Newton + line-search keeps φ < 1-clamp.
+#           pole at φ=1 (τ = τ_c). A bracketed Newton keeps φ < 1-clamp.
 #
 # General hc is handled WITHOUT touching the solver bodies, via the column
 # substitution G = hc*H (solve for the column height, then H = G/hc):

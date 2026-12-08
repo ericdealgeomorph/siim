@@ -158,3 +158,43 @@ def _donor_lists(rec):
         if r != j:
             donors[r].append(j)
     return donors
+
+
+def _trunk_donors(rec):
+    """Each node's trunk donor in the primary-receiver tree of a flat receiver
+    array (``_sanitized_receivers``): its donor with the largest upstream
+    count in that tree, ties to the lowest index; -1 at a head.
+
+    A trunk is the walk from an outlet up these donors (``_trunk_nodes``).
+    Under single-flow routing the count is ``area_out`` over the cell area, so
+    the walk is the walk up the largest-``area_out`` donor, node for node.
+    Under MFD ``receivers_out`` holds only each cell's largest-weight receiver
+    while ``area_out`` is spread over several, so a walk by ``area_out`` can
+    leave the primary network and end in a side branch below the basin's
+    divide; the tree's own count keeps the trunk on it. Raises ValueError
+    where the receivers hold a cycle or an index off the grid."""
+    from .routing import _d8_basin, _d8_stack, _flow_accumulate_sd
+    n = rec.size
+    if n and (rec.min() < 0 or rec.max() >= n):     # the kernels below do no bounds checks
+        raise ValueError("a receiver index is off the grid")
+    stack, outlet = np.empty(n, np.int64), np.full(n, -1, np.int64)
+    _d8_stack(rec, n, stack)
+    _d8_basin(rec, stack, n, outlet)
+    if (outlet < 0).any() or not np.array_equal(rec[outlet], outlet):
+        raise ValueError("the receivers hold a cycle")
+    count = np.ones(n)
+    _flow_accumulate_sd(count, stack, rec)
+    i = np.arange(n)
+    flows = rec != i
+    key = np.full(n, -1, np.int64)                 # count first, then the lower index
+    np.maximum.at(key, rec[flows], count.astype(np.int64)[flows] * n + (n - 1 - i[flows]))
+    return np.where(key >= 0, n - 1 - key % n, -1)
+
+
+def _trunk_nodes(up, outlet):
+    """The trunk from ``outlet`` up the trunk donors ``up`` (``_trunk_donors``),
+    headwater first."""
+    path = [int(outlet)]
+    while up[path[-1]] >= 0:
+        path.append(int(up[path[-1]]))
+    return np.array(path[::-1])

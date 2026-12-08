@@ -1,5 +1,5 @@
 """Numba threading for siim's parallel kernels: the layer they run on and the
-thread count of the level-scheduled eroder.
+thread count of the parallel eroder (``parallel_erode``).
 
 ``siim/__init__.py`` sets numba's layer priority (TBB, else workqueue) before
 numba is imported; numba picks the layer when its thread pool launches.
@@ -44,17 +44,20 @@ def performance_cores():
 
 @contextlib.contextmanager
 def level_threads(active=True):
-    """Run the level-scheduled eroder (``parallel_erode``) with as many threads
+    """Run the parallel eroder (``parallel_erode``) with as many threads
     as the CPU has performance cores (a count, not a pinning; the system
     schedules them); ``active=False`` (the serial eroder) leaves it alone.
 
-    The eroder opens one parallel region per drainage level, each a few hundred
+    Under D-inf and MFD routing the eroder opens one parallel region per
+    drainage level above its size cutoff, each a few hundred
     nodes, so its fork/join cost grows with the thread count and the slower
     efficiency cores hold every level back (ED-168: 4 threads beat 8 and 10 on
     the 101 x 101 grid, on both layers, on a 4 P + 6 E core laptop). Every
-    other parallel kernel keeps the caller's count. The count is never raised
-    above the caller's (``NUMBA_NUM_THREADS`` or ``numba.set_num_threads``) and
-    is restored on exit."""
+    other parallel kernel keeps the caller's count. The single-flow subtree
+    schedule (one region for each walk pass and one for the eroder) runs under
+    the same count. The count is never
+    raised above the caller's (``NUMBA_NUM_THREADS`` or
+    ``numba.set_num_threads``) and is restored on exit."""
     p = performance_cores() if active else None
     # the serial eroder never asks numba: that would launch its thread pool
     n = None if p is None else numba.get_num_threads()

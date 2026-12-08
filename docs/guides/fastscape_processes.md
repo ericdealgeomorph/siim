@@ -54,20 +54,18 @@ Both helpers take the same options:
 |--------|--------|---------|
 | `mode` | `'B'` (default), `'A'`, `'C'` | bedrock + ice thickness (bed memory) vs ice surface vs `'C'` = B + carve; case-insensitive, and the long names `'bedrock+ice_thickness'` / `'ice_surface'` work too. Mode `'D'` raises: it needs `siim2d`'s in-house driver |
 | `carve` | `None` → off (default), `True`, `False` | sub-grid glacier-width carving (mode B); `mode='C'` is the alias that turns it on (`mode='C', carve=False` raises) |
-| `trunk_surface` | `None` → mode-dependent (default), `True`, `False` | fabricated trunk-surface routing — converge trunk flow onto the centerline (mode B/C); `None` is on for mode C, off for plain B |
+| `trunk_surface` | `None` → off (default), `True`, `False` | fabricated trunk-surface routing — converge trunk flow onto the centerline (mode B/C); deprecated, off in every mode since 0.11.0 |
 | `routing` | `'single'` (default), `'multiple'`, `'infinite'` | D8 single-flow, multiple-flow-direction, or Tarboton D-infinity; the router codes `'mfd'` (= `'multiple'`) and `'dinf'` (= `'infinite'`) are accepted as aliases. `'mfd'` raises for `mode='A'`, and the remaining guards (a transect `glacial_spl__closure_flux`, square cells) are enforced by the processes that own those inputs. Mode C with `trunk_surface=True` is supported; the dip input `surf2erode__trunk_dip_k` then defaults to the MFD value 1.0 (`constants.TRUNK_DIP_K_MFD`), and an explicit value wins. Set `flow__mfd_exponent` alongside it; `glacial_spl__slope_normalise` defaults to `None`, which resolves ON for any multi-receiver router (D-inf and MFD) and OFF for single-flow. |
 | `flexure` | `False` (default), `True` | add glacial-isostatic flexure |
 | `sediment` | `False` (default), `True` | add sediment tracking |
 
-Every flag defaults off except `trunk_surface`, which follows the *mode-C
-standard* exactly as the {class}`siim.siim2d.siim` wrapper does: on for mode C
-(`mode='C'`, or `mode='B'` with `carve=True`), off otherwise.
-`glacial_model(mode='C')` with no extra inputs therefore **is** native mode C:
-trunk-surface routing on (`TrunkSurfaceToErode` in the `surf2erode` slot) and
-`widening_rate=3`, run as `siim2d` runs mode C with
+Every flag defaults off. `trunk_surface` follows the *mode-C standard* exactly as
+the {class}`siim.siim2d.siim` wrapper does, off in every mode since 0.11.0
+(deprecated). `glacial_model(mode='C')` with no extra inputs therefore **is**
+native mode C: the plain carved composition (`GlacialSurfaceToErode` in the
+`surf2erode` slot) and `widening_rate=15`, run as `siim2d` runs mode C with
 `inner_passes=1, inner_relax=1.0` (this facade routes once per step, so it has
-no within-step damping). An explicit value always wins; `trunk_surface=False`
-gives the plain carved composition (`GlacialSurfaceToErode`).
+no within-step damping). `trunk_surface=True` swaps in `TrunkSurfaceToErode`.
 
 ## The processes
 
@@ -75,14 +73,15 @@ Every class the helpers wire in is exported from `siim.fastscape`:
 `GlacialLaw`, `GlacialFlowAccumulator`, `GlacialSPLModeA`, `GlacialSPLModeB`,
 `GlacialSPLModeC`, `GlacialSurfaceToErode`, `TrunkSurfaceToErode`,
 `GlacialFlexure`, `SedimentTracker`, `D8FlowRouter`, `DinfFlowRouter`,
-`MfdFlowRouter`, `GlacialBlockUplift`, `HillslopeDiffusion` and
+`MfdFlowRouter`, `GlacialBlockUplift`, `HillslopeDiffusion`, `GlacialHillslopeDiffusion` (the same on the post-uplift bed, wired for modes B and C) and
 `InitialTopography`, together
 with two reusable forcing processes (`WaveUplift`, `PlateauSurface`). A model
 can therefore be written out as an explicit `xs.Model({...})` from these and
-fastscape's stock processes alone. Across the modes only two slots change:
+fastscape's stock processes alone. Across the modes only three slots change:
+`diffusion` (`HillslopeDiffusion` in mode A, `GlacialHillslopeDiffusion` in B and C),
 `glacial_spl` (`GlacialSPLModeA` / `GlacialSPLModeB` / `GlacialSPLModeC`) and
 `surf2erode` (fastscape's `SurfaceAfterTectonics` / `GlacialSurfaceToErode` /
-`TrunkSurfaceToErode` for the mode-C standard; under `routing='mfd'` the
+`TrunkSurfaceToErode` with `trunk_surface=True`; under `routing='mfd'` the
 helpers wire a private subclass of it whose only difference is the
 `trunk_dip_k` default, 1.0, which an explicit model sets as an input). The
 classes can also be

@@ -252,6 +252,20 @@ def _neighbour(j, i, dj, di, ny, nx, wrap_y, wrap_x):
     return jn * nx + ii
 
 
+@numba.njit(cache=True, inline='always')
+def _neighbour8(c, d, inner, off, ny, nx, wrap_y, wrap_x):
+    """The ``d``-th 8-neighbour of the flat cell ``c``, in the row-major scan
+    order of ``(_MFD_DJ, _MFD_DI)``: for a cell off the domain edge
+    (``inner``) the fixed offset ``off[d]``, with no division and no wrap
+    test; for an edge cell :func:`_neighbour` (wrapped on a looped axis, -1
+    past a non-looped edge). ``off = _MFD_DJ*nx + _MFD_DI``."""
+    if inner:
+        return c + off[d]
+    j = c // nx
+    return _neighbour(j, c - j * nx, _MFD_DJ[d], _MFD_DI[d], ny, nx,
+                      wrap_y, wrap_x)
+
+
 @numba.njit(cache=True)
 def _priority_flood_eps(z_flat, ny, nx, interior_flat, eps, wrap_y, wrap_x,
                         z_fill):
@@ -287,6 +301,13 @@ def _priority_flood_eps(z_flat, ny, nx, interior_flat, eps, wrap_y, wrap_x,
     aside = np.empty(nn, dtype=np.int64)     # expanded, a lower neighbour left
     hz = np.empty(nn, dtype=np.float64)      # the rims' heap: a cell at most once
     hi = np.empty(nn, dtype=np.int64)
+    # The cells off the domain edge, and their neighbours' fixed offsets
+    # (see _neighbour8).
+    is_inner = np.zeros(nn, dtype=np.uint8)
+    for jj in range(1, ny - 1):
+        for ii in range(1, nx - 1):
+            is_inner[jj * nx + ii] = 1
+    off = _MFD_DJ * nx + _MFD_DI
     head = 0
     tail = 0
     n_aside = 0
@@ -305,23 +326,19 @@ def _priority_flood_eps(z_flat, ny, nx, interior_flat, eps, wrap_y, wrap_x,
             c = work[head]
             head += 1
             floor = z_fill[c] + eps
-            j = c // nx
-            i = c % nx
+            inner = is_inner[c] != 0
             left = False
-            for dj in range(-1, 2):
-                for di in range(-1, 2):
-                    if dj == 0 and di == 0:
-                        continue
-                    n = _neighbour(j, i, dj, di, ny, nx, wrap_y, wrap_x)
-                    if n < 0 or final[n]:
-                        continue
-                    if z_flat[n] >= floor:
-                        z_fill[n] = z_flat[n]
-                        final[n] = 1
-                        work[tail] = n
-                        tail += 1
-                    elif z_flat[n] < floor:     # not a bare else: a NaN neighbour is skipped, as the heap flood did
-                        left = True
+            for d in range(8):
+                n = _neighbour8(c, d, inner, off, ny, nx, wrap_y, wrap_x)
+                if n < 0 or final[n]:
+                    continue
+                if z_flat[n] >= floor:
+                    z_fill[n] = z_flat[n]
+                    final[n] = 1
+                    work[tail] = n
+                    tail += 1
+                elif z_flat[n] < floor:     # not a bare else: a NaN neighbour is skipped, as the heap flood did
+                    left = True
             if left:
                 aside[n_aside] = c
                 n_aside += 1
@@ -329,16 +346,13 @@ def _priority_flood_eps(z_flat, ny, nx, interior_flat, eps, wrap_y, wrap_x,
         for t in range(n_aside):
             c = aside[t]
             floor = z_fill[c] + eps
-            j = c // nx
-            i = c % nx
+            inner = is_inner[c] != 0
             left = False
-            for dj in range(-1, 2):
-                for di in range(-1, 2):
-                    if dj == 0 and di == 0:
-                        continue
-                    n = _neighbour(j, i, dj, di, ny, nx, wrap_y, wrap_x)
-                    if n >= 0 and not final[n] and z_flat[n] < floor:
-                        left = True
+            for d in range(8):
+                n = _neighbour8(c, d, inner, off, ny, nx, wrap_y, wrap_x)
+                if n >= 0 and not final[n] and z_flat[n] < floor:
+                    left = True
+                    break
             if left:
                 hn = _heap_push(hz, hi, hn, z_fill[c], c)
         n_aside = 0
@@ -347,18 +361,14 @@ def _priority_flood_eps(z_flat, ny, nx, interior_flat, eps, wrap_y, wrap_x,
         # --- the lowest rim raises what it still holds
         zc, c, hn = _heap_pop(hz, hi, hn)
         floor = zc + eps
-        j = c // nx
-        i = c % nx
-        for dj in range(-1, 2):
-            for di in range(-1, 2):
-                if dj == 0 and di == 0:
-                    continue
-                n = _neighbour(j, i, dj, di, ny, nx, wrap_y, wrap_x)
-                if n >= 0 and not final[n] and z_flat[n] < floor:
-                    z_fill[n] = floor
-                    final[n] = 1
-                    work[tail] = n
-                    tail += 1
+        inner = is_inner[c] != 0
+        for d in range(8):
+            n = _neighbour8(c, d, inner, off, ny, nx, wrap_y, wrap_x)
+            if n >= 0 and not final[n] and z_flat[n] < floor:
+                z_fill[n] = floor
+                final[n] = 1
+                work[tail] = n
+                tail += 1
 
 
 @numba.njit(cache=True, parallel=True)
@@ -842,43 +852,38 @@ def _d8_receivers(z_flat, ny, nx, dx, dy, interior_flat, rec, lengths,
 
     Serial: each cell writes only its own ``rec``/``lengths`` and reads only
     ``z_flat``, so the result is independent of iteration order (a prange over
-    the outer loop would be bit-for-bit identical; kept serial per Map 4 §4)."""
-    for idx in range(ny * nx):
-        if interior_flat[idx] == 0:
-            rec[idx] = idx
-            lengths[idx] = 0.0
-            continue
-        j = idx // nx
-        i = idx % nx
-        z_c = z_flat[idx]
-        smax = _D8_TINY
-        best = idx
-        best_l = 0.0
-        for jj in range(-1, 2):
-            jn = j + jj
-            if jn < 0 or jn >= ny:
-                if wrap_y:
-                    jn = jn % ny
-                else:
+    the rows would be bit-for-bit identical, but its fork/join costs more than
+    the whole scan on a small grid: ED-365). The 8 link lengths are computed
+    once, by the formula above, and a cell off the domain edge reads its
+    neighbours at fixed offsets (:func:`_neighbour8`)."""
+    off = _MFD_DJ * nx + _MFD_DI
+    ll = np.empty(8, dtype=np.float64)
+    for d in range(8):
+        ll[d] = np.sqrt((dx * _MFD_DI[d]) ** 2 + (dy * _MFD_DJ[d]) ** 2)
+    for j in range(ny):
+        row_inner = 0 < j < ny - 1
+        for i in range(nx):
+            idx = j * nx + i
+            if interior_flat[idx] == 0:
+                rec[idx] = idx
+                lengths[idx] = 0.0
+                continue
+            inner = row_inner and 0 < i < nx - 1
+            z_c = z_flat[idx]
+            smax = _D8_TINY
+            best = idx
+            best_l = 0.0
+            for d in range(8):
+                n = _neighbour8(idx, d, inner, off, ny, nx, wrap_y, wrap_x)
+                if n < 0:
                     continue
-            for ii in range(-1, 2):
-                if jj == 0 and ii == 0:
-                    continue
-                in_ = i + ii
-                if in_ < 0 or in_ >= nx:
-                    if wrap_x:
-                        in_ = in_ % nx
-                    else:
-                        continue
-                n = jn * nx + in_
-                l = np.sqrt((dx * ii) ** 2 + (dy * jj) ** 2)
-                slope = (z_c - z_flat[n]) / l
+                slope = (z_c - z_flat[n]) / ll[d]
                 if slope > smax:
                     smax = slope
                     best = n
-                    best_l = l
-        rec[idx] = best
-        lengths[idx] = best_l
+                    best_l = ll[d]
+            rec[idx] = best
+            lengths[idx] = best_l
 
 
 @numba.njit(cache=True)
@@ -1050,3 +1055,60 @@ def _levels_dinf(stack, nb_receivers, receivers):
         order[cursor[lv]] = i
         cursor[lv] += 1
     return order, offsets, nlev
+
+
+@numba.njit(cache=True)
+def _subtrees_sfr(stack, rec, target):
+    """Split the SFR forest into a trunk and bins of independent subtrees, for
+    the subtree-scheduled parallel walk and eroder (one fork/join a call, where
+    the levels of :func:`_levels_sfr` take one a level).
+
+    Returns ``(trunk, n_trunk, sub_nodes, bin_off, n_bins)``:
+    ``trunk[:n_trunk]`` are the nodes draining more than ``target`` nodes
+    (their own included), in stack order; ``sub_nodes[bin_off[b]:bin_off[b+1]]``
+    is bin ``b``, whole subtrees below the trunk packed in stack order up to
+    ``target`` nodes a bin (a subtree larger than the room left opens a new
+    bin). A node's receiver is on the trunk or earlier in its own bin, so the
+    trunk walked first and then the bins in any order, each in its own order,
+    is the stack walk's result bit for bit."""
+    n = stack.shape[0]
+    subsize = np.ones(n, dtype=np.int32)      # nodes draining through each node, itself included
+    _flow_accumulate_sd(subsize, stack, rec)
+    # owner: -1 = trunk, else the node's bin
+    owner = np.full(n, -1, dtype=np.int32)
+    trunk = np.empty(n, dtype=np.int64)
+    n_trunk = 0
+    bin_count = np.zeros(n, dtype=np.int32)
+    n_bins = 0
+    cur_bin = -1
+    cur_sz = 0
+    for idx in range(n):                      # receivers before donors
+        i = stack[idx]
+        if subsize[i] > target:
+            trunk[n_trunk] = i
+            n_trunk += 1
+            continue
+        r = rec[i]
+        if r == i or owner[r] < 0:            # a subtree's root
+            sz = subsize[i]
+            if cur_bin < 0 or cur_sz + sz > target:
+                cur_bin = n_bins
+                n_bins += 1
+                cur_sz = 0
+            owner[i] = cur_bin
+            bin_count[cur_bin] += sz
+            cur_sz += sz
+        else:
+            owner[i] = owner[r]
+    bin_off = np.zeros(n_bins + 1, dtype=np.int64)
+    for b in range(n_bins):
+        bin_off[b + 1] = bin_off[b] + bin_count[b]
+    cursor = bin_off[:-1].copy()
+    sub_nodes = np.empty(bin_off[n_bins], dtype=np.int64)
+    for idx in range(n):
+        i = stack[idx]
+        b = owner[i]
+        if b >= 0:
+            sub_nodes[cursor[b]] = i
+            cursor[b] += 1
+    return trunk, n_trunk, sub_nodes, bin_off, n_bins

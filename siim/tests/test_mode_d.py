@@ -42,7 +42,9 @@ _D = dict(_PHYSICS, T=1e4, nt=11, nt_out=11, Lx=1e4, Ly=1e4, nx=41, ny=41,
 _D_ROWS = ('glacial_spl__hc_cell', 'glacial_spl__channel')   # the rows only mode D stores
 _D_KNOBS = dict(inner_damping=_constants.MODE_BCD_INNER_DAMPING, inner_passes=_constants.INNER_PASSES,
                 flow_routing='mfd', width_hack_k=_constants.WIDTH_HACK_K, parallel_erode=False,
-                trunk_surface=_constants.MODE_D_TRUNK_SURFACE)
+                trunk_surface=_constants.MODE_D_TRUNK_SURFACE,
+                # gate: mode D's own widening-rate default (Eric, 2026-12-01: D 1, C 15), spelled out as its other knobs
+                widening_rate=_constants.MODE_D_WIDENING_RATE)
 
 
 # ---------------------------------------------------------------------------
@@ -536,11 +538,13 @@ def test_mode_d_defaults_resolve():
         threading_layer() in C.MFD_PARALLEL_ERODE_LAYERS)
     assert siim2d(dict(_D, mode='d')).regime_switch
     assert not siim2d(dict(_D, mode='C')).regime_switch
+    assert m.widening_rate == C.MODE_D_WIDENING_RATE == 1.0          # mode D's own default (Eric, 2026-12-01)
 
 
 def test_mode_d_explicit_values_win():
+    # gate: widening_rate joins the knobs whose explicit value wins (mode D's own default since 2026-12-01)
     kw = dict(inner_relax=1.0, width_hack_k=0.5, trunk_surface=True,
-              routing_filter_factor=0.0, parallel_erode=True, channel_bed_bar=2.0)
+              routing_filter_factor=0.0, parallel_erode=True, channel_bed_bar=2.0, widening_rate=3.0)
     assert kw['channel_bed_bar'] != _constants.REGIME_BED_BAR      # an explicit value, not the default
     m = siim2d(dict(_D, **kw))
     assert {k: getattr(m, k) for k in kw} == kw

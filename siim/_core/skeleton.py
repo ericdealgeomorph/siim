@@ -16,11 +16,11 @@ from ..constants import (BL as _BL, FLOTATION_GATE as _FLOT_GATE,
                          FLOTATION_RAMP as _FLOT_RAMP, S_FLOOR_BC as _S_FLOOR)
 from .solvers import _modeb_closure
 from .eroders import (_erode_modeb_sfr, _erode_modeb_dinf,
-                      _erode_modeb_sfr_levels, _erode_modeb_dinf_levels,
+                      _erode_modeb_sfr_subtrees, _erode_modeb_dinf_levels,
                       _erode_modeb_eff, _erode_modeb_eff_levels,
                       _modeb_border_erosion)
 from .diffusion import _diffuse_H_2d
-from .routing import (_priority_flood_eps, _levels_sfr, _levels_dinf,
+from .routing import (_priority_flood_eps, _levels_dinf, _subtrees_sfr,
                       gamma_scaled_lengths)
 
 
@@ -237,6 +237,56 @@ def _glac_fast_solve_modeA_dinf(z_flat, ice_flux, water_flux, H_flat, law_code, 
                       lambda_c, tau_c, coulomb_clamp, rho_g_g, dt,
                       stack, nb_receivers, receivers, weights, lengths)
 
+@numba.njit(cache=True, inline='always')
+def _walk_node_sfr(inode, zb_flat, ice_flux, H_flat, law_code, Lg, rec, hcc,
+                   cg, lambda_p, lambda_c, tau_c, rho_g_g, coulomb_clamp,
+                   warm_H):
+    """One node of the SFR mode-B joint walk (step 1 of
+    :func:`_glac_fast_solve_modeB_sfr`), its receiver already solved. It writes
+    ``H_flat[inode]`` itself because an icy border is left as it is: the
+    zero-gradient thickness is set after the interior is solved."""
+    r = rec[inode]
+    if r == inode:
+        # border: ice-free -> H = 0; icy -> leave provisional here and
+        # set the zero-gradient thickness after the interior is solved.
+        if ice_flux[inode] <= 0.0:
+            H_flat[inode] = 0.0
+        return
+    if ice_flux[inode] <= 0.0:
+        H_flat[inode] = 0.0
+        return
+    L = Lg[inode]
+    if L <= 0.0:
+        H_flat[inode] = 0.0
+        return
+    zs_r = zb_flat[r] + hcc[r] * H_flat[r]
+    a = zb_flat[inode] - zs_r
+    H_flat[inode] = _modeb_closure(
+        law_code, False, a, ice_flux[inode], L, hcc[inode],
+        cg, lambda_p, lambda_c, tau_c, rho_g_g, coulomb_clamp,
+        H0=H_flat[inode] if warm_H else np.nan)
+
+
+@numba.njit(cache=True, parallel=True)
+def _walk_modeb_sfr_subtrees(zb_flat, ice_flux, H_flat, law_code, Lg, rec, hcc,
+                             cg, lambda_p, lambda_c, tau_c, rho_g_g,
+                             coulomb_clamp, warm_H,
+                             trunk, n_trunk, sub_nodes, bin_off, n_bins):
+    """One pass of the SFR joint walk on the subtree schedule of
+    :func:`siim._core.routing._subtrees_sfr`: the trunk serially, then the bins
+    under one ``prange``. The stack walk's result bit for bit at any thread
+    count (each node reads its receiver alone and writes itself alone)."""
+    for j in range(n_trunk):
+        _walk_node_sfr(trunk[j], zb_flat, ice_flux, H_flat, law_code, Lg, rec,
+                       hcc, cg, lambda_p, lambda_c, tau_c, rho_g_g,
+                       coulomb_clamp, warm_H)
+    for b in numba.prange(n_bins):
+        for k in range(bin_off[b], bin_off[b + 1]):
+            _walk_node_sfr(sub_nodes[k], zb_flat, ice_flux, H_flat, law_code,
+                           Lg, rec, hcc, cg, lambda_p, lambda_c, tau_c,
+                           rho_g_g, coulomb_clamp, warm_H)
+
+
 @numba.njit(cache=True)
 def _glac_fast_solve_modeB_sfr(zb_flat, ice_flux, water_flux,
                                H_flat, surface_out,
@@ -245,7 +295,8 @@ def _glac_fast_solve_modeB_sfr(zb_flat, ice_flux, water_flux,
                                ny, nx, dx_cell, dy_cell, border_bed_uplift,
                                bl=_BL, gate=_FLOT_GATE, ramp=_FLOT_RAMP,
                                wrap_y=False, wrap_x=False,
-                               parallel_erode=False, hc_cell=None, toe_c=None):
+                               parallel_erode=False, hc_cell=None, toe_c=None,
+                               warm_H=False, subtree_target=0):
     """SFR + mode B (zb-tracking joint walk + lake-fill), law-agnostic skeleton.
 
     One ``@njit(cache=True)`` kernel for all three sliding laws; the per-law
@@ -316,16 +367,28 @@ def _glac_fast_solve_modeB_sfr(zb_flat, ice_flux, water_flux,
         its implicit solution is the flotation sliding mode). Safe ceiling 0.2
         (see constants.FLOTATION_RAMP). Only active when ``gate`` is on.
     parallel_erode : bool
-        Run the erosion step level-scheduled in parallel (topological levels
-        of the flow graph; _core.routing._levels_sfr +
-        eroders._erode_modeb_sfr_levels). BIT-FOR-BIT with the serial eroder
-        at any thread count (disjoint writes, identical per-node arithmetic;
-        pinned by test_parallel_erode). Default False.
+        Run the joint walk and the erosion step in parallel on independent
+        subtrees of the flow graph (_core.routing._subtrees_sfr +
+        _walk_modeb_sfr_subtrees and eroders._erode_modeb_sfr_subtrees).
+        BIT-FOR-BIT with the serial walk and eroder at any thread count
+        (disjoint writes, identical per-node arithmetic; pinned by
+        test_parallel_erode). Default False.
     toe_c : ndarray or None
         EXPERIMENTAL 2D toe slope correction: the per-node factor on the
         glacial slope (``siim._core.step.toe_slope_factor``, always positive).
         The joint walk and the eroders read ``lengths / toe_c``; the border
         budget (step 5b) keeps the raw lengths. None = today's kernel.
+    warm_H : bool
+        Warm starts (the model's ``warm_start``): each joint-walk closure
+        starts from the cell's incoming H, and the Coulomb erosion Newton's
+        inner H solves from the previous residual's. Results move only within
+        solver tolerance. False (default) = the cold path, bit for bit.
+    subtree_target : int
+        Under ``parallel_erode``, the most nodes a subtree bin holds (the
+        ``target`` of _core.routing._subtrees_sfr); a node draining more is on
+        the serial trunk, so 0 (default) walks every node serially.
+        Scheduling only: results do not depend on it. run_modeB_kernel passes
+        the constants.PARALLEL_SUBTREE_* value.
     """
     Ko, Co, ce, n, nu, m, mu, cg, alpha_g, lambda_p, lambda_c, tau_c, coulomb_clamp, rho_g_g, hc_over_H, D_H = p
     nn = zb_flat.shape[0]
@@ -376,29 +439,23 @@ def _glac_fast_solve_modeB_sfr(zb_flat, ice_flux, water_flux,
     # resolved by a 2-pass walk when any border is icy (the donor is visited
     # AFTER the border, so pass 1 uses the lagged border H as a bounded
     # provisional and pass 2 the corrected one — the 2D twin of siim1d's 2-pass
-    # _diag_walk). Ice-free borders get H = 0. ---
+    # _diag_walk). Ice-free borders get H = 0. Under parallel_erode the walk
+    # and the eroder (step 4) share one subtree schedule. ---
+    if parallel_erode:
+        trunk, n_trunk, sub_nodes, bin_off, n_bins = _subtrees_sfr(
+            stack, rec, subtree_target)
     n_pass = 2 if any_icy_border else 1
     for _pass in range(n_pass):
-        for inode in stack:
-            r = rec[inode]
-            if r == inode:
-                # border: ice-free -> H = 0; icy -> leave provisional here and
-                # set the zero-gradient thickness after the interior is solved.
-                if ice_flux[inode] <= 0.0:
-                    H_flat[inode] = 0.0
-                continue
-            if ice_flux[inode] <= 0.0:
-                H_flat[inode] = 0.0
-                continue
-            L = Lg[inode]
-            if L <= 0.0:
-                H_flat[inode] = 0.0
-                continue
-            zs_r = zb_flat[r] + hcc[r] * H_flat[r]
-            a = zb_flat[inode] - zs_r
-            H_flat[inode] = _modeb_closure(
-                law_code, False, a, ice_flux[inode], L, hcc[inode],
-                cg, lambda_p, lambda_c, tau_c, rho_g_g, coulomb_clamp)
+        if parallel_erode:
+            _walk_modeb_sfr_subtrees(
+                zb_flat, ice_flux, H_flat, law_code, Lg, rec, hcc,
+                cg, lambda_p, lambda_c, tau_c, rho_g_g, coulomb_clamp, warm_H,
+                trunk, n_trunk, sub_nodes, bin_off, n_bins)
+        else:
+            for inode in stack:
+                _walk_node_sfr(inode, zb_flat, ice_flux, H_flat, law_code, Lg,
+                               rec, hcc, cg, lambda_p, lambda_c, tau_c,
+                               rho_g_g, coulomb_clamp, warm_H)
         if any_icy_border:
             for i in range(nn):
                 if rec[i] == i and ice_flux[i] > 0.0:
@@ -440,21 +497,21 @@ def _glac_fast_solve_modeB_sfr(zb_flat, ice_flux, water_flux,
     z_pre = z_filled.copy()
 
     # --- 4. Erode the lake-filled view in place (per-law dispatch; serial
-    # walk, or level-scheduled parallel under the parallel_erode toggle —
+    # walk, or subtree-scheduled parallel under the parallel_erode toggle —
     # bit-for-bit twins). ---
     if parallel_erode:
-        order, offsets, nlev = _levels_sfr(stack, rec)
-        _erode_modeb_sfr_levels(law_code, z_filled, z_pre, water_flux,
-                                ice_flux, H_flat,
-                                Ko, Co, ce, n, nu, m, mu, cg, alpha_g, lambda_p,
-                                lambda_c, tau_c, coulomb_clamp, rho_g_g,
-                                dt, Lg, rec, order, offsets, nlev)
+        _erode_modeb_sfr_subtrees(law_code, z_filled, z_pre, water_flux,
+                                  ice_flux, H_flat,
+                                  Ko, Co, ce, n, nu, m, mu, cg, alpha_g,
+                                  lambda_p, lambda_c, tau_c, coulomb_clamp,
+                                  rho_g_g, dt, Lg, rec, trunk, n_trunk,
+                                  sub_nodes, bin_off, n_bins, warm_H=warm_H)
     else:
         _erode_modeb_sfr(law_code, z_filled, z_pre, water_flux, ice_flux,
                          H_flat,
                          Ko, Co, ce, n, nu, m, mu, cg, alpha_g, lambda_p,
                          lambda_c, tau_c, coulomb_clamp, rho_g_g,
-                         dt, Lg, stack, rec)
+                         dt, Lg, stack, rec, warm_H=warm_H)
 
     # --- 5. Erosion delta to zb (delta ≈ 0 inside lakes; carves persist).
     # Flotation gate: scale the glacial-erosion delta at an icy interior cell by
@@ -578,7 +635,8 @@ def _glac_fast_solve_modeB_dinf(zb_flat, ice_flux, water_flux, H_flat,
                                 border_bed_uplift, wrap_y, wrap_x,
                                 bl=_BL, gate=_FLOT_GATE, ramp=_FLOT_RAMP,
                                 parallel_erode=False, slope_normalise=False,
-                                hc_cell=None, toe_c=None):
+                                hc_cell=None, toe_c=None, warm_H=False,
+                                erode_min=0):
     """D-inf + mode B, law-agnostic skeleton.
 
     The D-inf twin of :func:`_glac_fast_solve_modeB_sfr` and the routing twin of
@@ -605,6 +663,12 @@ def _glac_fast_solve_modeB_dinf(zb_flat, ice_flux, water_flux, H_flat,
     the SFR twin).
     ``parallel_erode``: level-scheduled parallel erosion step,
     bit-for-bit with the serial eroder (see the SFR twin). Default False.
+    ``erode_min``: the effective-receiver eroder runs a level of fewer nodes
+    serially (0, the default: every level in parallel); scheduling only,
+    results do not depend on it. run_modeB_kernel passes the
+    constants.PARALLEL_ERODE_LEVEL_MIN values. The joint walk stays serial
+    here: level-scheduled it gains nothing (conventions.md, 2026-11-13 and
+    2026-12-07).
 
     ``slope_normalise`` (kernel default False; the facades pass the
     router-derived value, see
@@ -629,6 +693,9 @@ def _glac_fast_solve_modeB_dinf(zb_flat, ice_flux, water_flux, H_flat,
     gamma scaling as ``lengths_s / toe_c``, so the closure and every eroder
     read it; the step-5b border budget keeps the raw lengths. None = today's
     kernel.
+
+    ``warm_H``: the solver warm starts of the SFR twin (default False = cold;
+    the non-normalised D-inf eroders always run cold).
     """
     Ko, Co, ce, n, nu, m, mu, cg, alpha_g, lambda_p, lambda_c, tau_c, coulomb_clamp, rho_g_g, hc_over_H, D_H = p
     nn = zb_flat.shape[0]
@@ -716,7 +783,8 @@ def _glac_fast_solve_modeB_dinf(zb_flat, ice_flux, water_flux, H_flat,
                 continue
             H_flat[inode] = _modeb_closure(
                 law_code, False, a, ice_flux[inode], L_eff, hcc[inode],
-                cg, lambda_p, lambda_c, tau_c, rho_g_g, coulomb_clamp)
+                cg, lambda_p, lambda_c, tau_c, rho_g_g, coulomb_clamp,
+                H0=H_flat[inode] if warm_H else np.nan)
         if any_icy_border:
             for i in range(nn):
                 if receivers[i, 0] == i and ice_flux[i] > 0.0:
@@ -758,7 +826,8 @@ def _glac_fast_solve_modeB_dinf(zb_flat, ice_flux, water_flux, H_flat,
                                     lambda_p, lambda_c, tau_c, coulomb_clamp,
                                     rho_g_g, dt,
                                     nb_receivers, receivers, weights, lengths_s,
-                                    order, offsets, nlev)
+                                    order, offsets, nlev, erode_min,
+                                    warm_H=warm_H)
         else:
             _erode_modeb_dinf_levels(law_code, z_filled, z_pre, water_flux,
                                      ice_flux, H_flat,
@@ -772,7 +841,8 @@ def _glac_fast_solve_modeB_dinf(zb_flat, ice_flux, water_flux, H_flat,
                          H_flat,
                          Ko, Co, ce, n, nu, m, mu, cg, alpha_g, lambda_p,
                          lambda_c, tau_c, coulomb_clamp, rho_g_g, dt,
-                         stack, nb_receivers, receivers, weights, lengths_s)
+                         stack, nb_receivers, receivers, weights, lengths_s,
+                         warm_H=warm_H)
     else:
         _erode_modeb_dinf(law_code, z_filled, z_pre, water_flux, ice_flux,
                           H_flat,
@@ -847,7 +917,8 @@ def _glac_fast_solve_modeB_dinf(zb_flat, ice_flux, water_flux, H_flat,
 
 
 @numba.njit(cache=True)
-def _diag_walk(zb, Qg, H_out, law_code, p, dx, didx_l, didx_r, nx, cs=None, wx=None):
+def _diag_walk(zb, Qg, H_out, law_code, p, dx, didx_l, didx_r, nx, cs=None, wx=None,
+               warm_H=False):
     """Mode-B 1D joint walk (H + surface), law-agnostic skeleton.
 
     The 1D twin of the 2D mode-B skeletons. Walk both sides of the divide from
@@ -874,6 +945,9 @@ def _diag_walk(zb, Qg, H_out, law_code, p, dx, didx_l, didx_r, nx, cs=None, wx=N
     rise over dx, the node is solved again at the uncorrected step (L = dx,
     the plain receiver), as ``siim.siim1d._toe_receiver``. The branch is
     judged on the closure's H, before siim1d's optional interior H diffusion.
+
+    ``warm_H``: each closure starts from the node's incoming H (the previous
+    step's, or pass 1's on pass 2) instead of its cold guess.
     """
     Ko, Co, ce, n, nu, m, mu, cg, alpha_g, lambda_p, lambda_c, tau_c, clamp, rho_g_g, hc_over_H, D_H = p
     # left side: outlet at i=0; walk i=1..didx_l, receiver is i-1.
@@ -894,16 +968,17 @@ def _diag_walk(zb, Qg, H_out, law_code, p, dx, didx_l, didx_r, nx, cs=None, wx=N
                         rise = max(zs_r - zb[i - 2] - hc_over_H * H_out[i - 2], 0.0)
                         zr += wx[i] * rise
                     L = dx / cs[i]
+                H0 = H_out[i] if warm_H else np.nan
                 H_out[i] = _modeb_closure(law_code, False, zb[i] - zr, Qg[i], L,
                                           hc_over_H, cg, lambda_p, lambda_c,
-                                          tau_c, rho_g_g, clamp)
+                                          tau_c, rho_g_g, clamp, H0=H0)
                 # its fallback: a corrected slope no steeper than the bare rise
                 # takes the uncorrected step (without an extension it would be
                 # a non-positive slope, which the mode-B closure never yields)
                 if rise > 0.0 and cs[i] * (zb[i] + hc_over_H * H_out[i] - zr) <= rise:
                     H_out[i] = _modeb_closure(law_code, False, zb[i] - zs_r, Qg[i], dx,
                                               hc_over_H, cg, lambda_p, lambda_c,
-                                              tau_c, rho_g_g, clamp)
+                                              tau_c, rho_g_g, clamp, H0=H0)
             if icy:
                 H_out[0] = H_out[1]                  # zero-gradient thickness
     # right side: outlet at i=nx-1; walk i=nx-2..didx_r, receiver is i+1
@@ -924,12 +999,13 @@ def _diag_walk(zb, Qg, H_out, law_code, p, dx, didx_l, didx_r, nx, cs=None, wx=N
                         rise = max(zs_r - zb[i + 2] - hc_over_H * H_out[i + 2], 0.0)
                         zr += wx[i] * rise
                     L = dx / cs[i]
+                H0 = H_out[i] if warm_H else np.nan
                 H_out[i] = _modeb_closure(law_code, False, zb[i] - zr, Qg[i], L,
                                           hc_over_H, cg, lambda_p, lambda_c,
-                                          tau_c, rho_g_g, clamp)
+                                          tau_c, rho_g_g, clamp, H0=H0)
                 if rise > 0.0 and cs[i] * (zb[i] + hc_over_H * H_out[i] - zr) <= rise:
                     H_out[i] = _modeb_closure(law_code, False, zb[i] - zs_r, Qg[i], dx,
                                               hc_over_H, cg, lambda_p, lambda_c,
-                                              tau_c, rho_g_g, clamp)
+                                              tau_c, rho_g_g, clamp, H0=H0)
             if icy:
                 H_out[nx - 1] = H_out[nx - 2]        # zero-gradient thickness

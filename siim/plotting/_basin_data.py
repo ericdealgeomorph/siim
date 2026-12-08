@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from .._core.outputs import _donor_lists, _sanitized_receivers
+from .._core.outputs import _sanitized_receivers, _trunk_donors, _trunk_nodes
 
 try:
     from numpy.exceptions import RankWarning as _RankWarning
@@ -110,21 +110,10 @@ def basin_history_data(m, n_basins, ref, t_start, t_end, n_samples, channel_thre
         lengths_t = m.lengths_out[t].flatten()
         z_flat = m.z_out[t].flatten()
         H_flat = m.H_out[t].flatten()
-        donor_list = _donor_lists(_sanitized_receivers(m.receivers_out[t]))
+        up = _trunk_donors(_sanitized_receivers(m.receivers_out[t]))
 
         for r, outlet in enumerate(outlets):
-            path = [int(outlet)]
-            node = int(outlet)
-            while True:
-                donors = donor_list[node]
-                if not donors:
-                    break
-                best = max(donors, key=lambda dd: area_t[dd])
-                if best in path:
-                    break
-                path.append(best)
-                node = best
-            nodes = np.array(path[::-1])
+            nodes = _trunk_nodes(up, outlet)      # extract_channel's walk
             if len(nodes) < 2:
                 continue  # The reference outlet has no channel at this step.
 

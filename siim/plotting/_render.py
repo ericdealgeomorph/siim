@@ -15,7 +15,7 @@ import functools
 
 import numpy as np
 import numba
-from scipy.ndimage import map_coordinates, gaussian_filter
+from scipy.ndimage import map_coordinates, gaussian_filter, grey_opening
 
 from ..constants import HC_OVER_H
 from .._palette import COLORS
@@ -29,7 +29,7 @@ __all__ = [
     "_smooth_ice_mask", "_field_ice_mask", "_clean_ice_mask",
     "_priority_flood", "_shade_rgb_soft", "_shade_stretch", "_ice_ramp",
     "ICE_RAMP_STOPS", "_water_flux_ramp",
-    "_channel_closure", "_trunk_ribbons",
+    "_channel_closure", "_trunk_ribbons", "_thread_cells", "_link_strips",
 ]
 
 # The glacier ramp of the depth-graded ('veil') ice shading: thin apron ->
@@ -69,11 +69,13 @@ def _rasterize_glacier_segments_payload(H_raster, payload_raster,
                                    seg_x1, seg_y1, seg_x2, seg_y2,
                                    seg_h1, seg_h2, seg_w1, seg_w2,
                                    seg_payload1, seg_payload2,
-                                   nx, ny, dx_grid, dy_grid):
+                                   nx, ny, dx_grid, dy_grid, power):
     """Rasterize parabolic depth and a scalar carried along the centerline.
 
     The deepest overlapping segment wins. Its interpolated payload is uniform
     across that section; trunk rendering supplies surface elevation here.
+    ``power`` shapes the section, ``1 - u**power`` at the fraction ``u`` of the
+    half-width: 2.0 is the parabola, a larger one a flatter top.
     """
     n_seg = seg_x1.shape[0]
     for s in range(n_seg):
@@ -111,7 +113,9 @@ def _rasterize_glacier_segments_payload(H_raster, payload_raster,
                 if half_w <= 0 or perp > half_w:
                     continue
                 h_interp = h1 * (1 - t) + h2 * t
-                h_here = h_interp * (1 - (perp / half_w) ** 2)
+                u = perp / half_w
+                # u * u at the parabola: the ribbons' arithmetic, bit for bit
+                h_here = h_interp * (1 - (u * u if power == 2.0 else u ** power))
                 idx = r * nx + c
                 if h_here > H_raster[idx]:
                     H_raster[idx] = h_here
@@ -121,9 +125,10 @@ def _rasterize_glacier_segments_payload(H_raster, payload_raster,
 @numba.njit(cache=True)
 def _rasterize_glacier_vertices_payload(H_raster, payload_raster,
                                    vx, vy, vh, vw, payload,
-                                   nx, ny, dx_grid, dy_grid):
+                                   nx, ny, dx_grid, dy_grid, power):
     """Per-vertex disk variant of _rasterize_glacier_segments_payload.
-    Uses the vertex's payload directly within its parabolic disk.
+    Uses the vertex's payload directly within its parabolic disk (``power``
+    as there).
     """
     n_v = vx.shape[0]
     for s in range(n_v):
@@ -145,7 +150,8 @@ def _rasterize_glacier_vertices_payload(H_raster, payload_raster,
                 d = np.sqrt(dxp * dxp + dyp * dyp)
                 if d >= half_w:
                     continue
-                h_here = hv * (1 - (d / half_w) ** 2)
+                u = d / half_w
+                h_here = hv * (1 - (u * u if power == 2.0 else u ** power))
                 idx = r * nx + c
                 if h_here > H_raster[idx]:
                     H_raster[idx] = h_here
@@ -551,12 +557,57 @@ def _variable_sigma_smooth(values, sigmas, ds):
     return out
 
 
+def _subgrid(nx, ny, Lx, Ly, oversample):
+    """The ``oversample``-fold subgrid the ice layers are rasterized on:
+    ``(dx_grid, dy_grid, nx_sub, ny_sub, dx_sub, dy_sub, width_floor)``, the
+    native and subgrid spacings, the subgrid's node counts, and the narrowest
+    band the raster draws gap-free across a diagonal (1.5 subgrid pixels)."""
+    dx_grid = Lx / (nx - 1)
+    dy_grid = Ly / (ny - 1)
+    nx_sub = (nx - 1) * oversample + 1
+    ny_sub = (ny - 1) * oversample + 1
+    dx_sub = Lx / (nx_sub - 1)
+    dy_sub = Ly / (ny_sub - 1)
+    return (dx_grid, dy_grid, nx_sub, ny_sub, dx_sub, dy_sub,
+            1.5 * max(dx_sub, dy_sub))
+
+
+def _wraps_seam(gap, spacing):
+    """Whether a receiver step of ``gap`` along one axis wraps a looped seam:
+    it is longer than two cells (a real step is at most one)."""
+    return np.abs(gap) > 2 * spacing
+
+
+def _rasterize_bands(seg, vert, nx_sub, ny_sub, dx_sub, dy_sub, power=2.0):
+    """Rasterize bands of ice onto the subgrid, ribbons and link strips
+    alike: ``seg`` their segments (one array each of x1, y1, x2, y2, h1, h2,
+    w1, w2, z1, z2) and ``vert`` the discs on their vertices (x, y, h, w, z);
+    either may be None. Returns ``(depth, payload)`` as 2D subgrid arrays:
+    the column depth, with the section ``1 - u**power``, and the carried
+    scalar z, both 0 off the bands."""
+    depth = np.zeros(ny_sub * nx_sub, dtype=float)
+    payload = np.zeros(ny_sub * nx_sub, dtype=float)
+    if seg is not None:
+        c = {k: np.ascontiguousarray(v, dtype=np.float64)
+             for k, v in seg.items()}
+        _rasterize_glacier_segments_payload(
+            depth, payload, c['x1'], c['y1'], c['x2'], c['y2'],
+            c['h1'], c['h2'], c['w1'], c['w2'], c['z1'], c['z2'],
+            nx_sub, ny_sub, dx_sub, dy_sub, float(power))
+    if vert is not None:
+        v = {k: np.ascontiguousarray(a, dtype=np.float64)
+             for k, a in vert.items()}
+        _rasterize_glacier_vertices_payload(
+            depth, payload, v['x'], v['y'], v['h'], v['w'], v['z'],
+            nx_sub, ny_sub, dx_sub, dy_sub, float(power))
+    return depth.reshape(ny_sub, nx_sub), payload.reshape(ny_sub, nx_sub)
+
+
 def _smoothed_glacier_paths(rec_2d, H_2d, area_2d, nx, ny, Lx, Ly,
                              alpha_g, channel_threshold, oversample):
     """Return the optional diagnostic overlay; no depth/velocity/flux rasters."""
-    nx_sub = (nx - 1) * oversample + 1
-    ny_sub = (ny - 1) * oversample + 1
-    step = 0.5 * min(Lx / (nx_sub - 1), Ly / (ny_sub - 1))
+    *_, dx_sub, dy_sub, _ = _subgrid(nx, ny, Lx, Ly, oversample)
+    step = 0.5 * min(dx_sub, dy_sub)
     paths, xc, yc, thickness = _trace_paths_arrays(
         rec_2d, H_2d, area_2d, nx, ny, Lx, Ly, channel_threshold)
     paths_xy = []
@@ -640,13 +691,8 @@ def _trunk_ribbons(rec_2d, H_2d, area_2d, zs_2d, cells, nx, ny, Lx, Ly,
     (mode D's ``hc_cell``), interpolated along the path.
     """
     H_2d = np.asarray(H_2d, dtype=float)
-    dx_grid = Lx / (nx - 1)
-    dy_grid = Ly / (ny - 1)
-    nx_sub = (nx - 1) * oversample + 1
-    ny_sub = (ny - 1) * oversample + 1
-    dx_sub = Lx / (nx_sub - 1)
-    dy_sub = Ly / (ny_sub - 1)
-    width_floor = 1.5 * max(dx_sub, dy_sub)
+    (dx_grid, dy_grid, nx_sub, ny_sub, dx_sub, dy_sub,
+     width_floor) = _subgrid(nx, ny, Lx, Ly, oversample)
     max_width = min(Lx, Ly) / 2
     s_step = 0.5 * min(dx_sub, dy_sub)
 
@@ -717,12 +763,10 @@ def _trunk_ribbons(rec_2d, H_2d, area_2d, zs_2d, cells, nx, ny, Lx, Ly,
         off_y = np.zeros(src.size)
         if wrap_x:                    # period nx*dx: column nx-1's right
             gap = xc[rcv] - xc[src]   # neighbour is column 0, ONE cell away
-            off_x = -np.sign(gap) * (nx * dx_grid) * (np.abs(gap)
-                                                      > 2 * dx_grid)
+            off_x = -np.sign(gap) * (nx * dx_grid) * _wraps_seam(gap, dx_grid)
         if wrap_y:
             gap = yc[rcv] - yc[src]
-            off_y = -np.sign(gap) * (ny * dy_grid) * (np.abs(gap)
-                                                      > 2 * dy_grid)
+            off_y = -np.sign(gap) * (ny * dy_grid) * _wraps_seam(gap, dy_grid)
         crosses = (off_x != 0.0) | (off_y != 0.0)
         src, rcv = src[crosses], rcv[crosses]
         off_x, off_y = off_x[crosses], off_y[crosses]
@@ -748,22 +792,153 @@ def _trunk_ribbons(rec_2d, H_2d, area_2d, zs_2d, cells, nx, ny, Lx, Ly,
                 seg['z1'].append(zs[src])
                 seg['z2'].append(zs[rcv])
 
-    depth = np.zeros(ny_sub * nx_sub, dtype=float)
-    surface = np.zeros(ny_sub * nx_sub, dtype=float)
-    if seg['x1']:
-        c = {k: np.ascontiguousarray(np.concatenate(v))
-             for k, v in seg.items()}
-        _rasterize_glacier_segments_payload(
-            depth, surface, c['x1'], c['y1'], c['x2'], c['y2'],
-            c['h1'], c['h2'], c['w1'], c['w2'], c['z1'], c['z2'],
-            nx_sub, ny_sub, dx_sub, dy_sub)
-    if vert['x']:
-        v = {k: np.ascontiguousarray(np.concatenate(vv))
-             for k, vv in vert.items()}
-        _rasterize_glacier_vertices_payload(
-            depth, surface, v['x'], v['y'], v['h'], v['w'], v['z'],
-            nx_sub, ny_sub, dx_sub, dy_sub)
-    return depth.reshape(ny_sub, nx_sub), surface.reshape(ny_sub, nx_sub)
+    return _rasterize_bands(
+        {k: np.concatenate(v) for k, v in seg.items()} if seg['x1'] else None,
+        {k: np.concatenate(v) for k, v in vert.items()} if vert['x'] else None,
+        nx_sub, ny_sub, dx_sub, dy_sub)
+
+
+# A cell is a THREAD when no 2x2 block of comparable ice holds it: its
+# thickness opened by a 2x2 block is under this share of its own.
+_THREAD_SHARE = 0.5
+# Laplacian passes on the strip nodes: enough to take the D8 staircase out of
+# a one-cell string, too few to pull it off its valley.
+_STRIP_RELAX = 3
+
+
+def _thread_cells(H_2d, rec_in, alpha_g, cell, width_cells, wrap_y=False,
+                  wrap_x=False, channel=None):
+    """Thread class of the link strips: the icy cells that form a
+    ONE-CELL-WIDE string narrower than ``width_cells`` grid cells.
+
+    A cell is in the class when it is icy, has a receiver, claims
+    ``W = alpha_g*H < width_cells*cell``, is THIN IN PLAN and lies ON A FLOW
+    PATH. Thin in plan: its thickness opened by a 2x2 block (the largest, over
+    the four blocks that hold the cell, of the block's thinnest ice) is under
+    half its own, so no block of comparable ice surrounds it and it is neither
+    sheet nor film. On a flow path: its receiver is icy, or a thread drains
+    into it, which leaves a lone icy cell, and a film finger shedding sideways
+    off a spur, to the cell layer. ``channel`` (mode D: the model's own channel
+    cells) restricts the class further: a sheet cell is a slab over its whole
+    cell, never a strip.
+
+    Returns ``(cells, H_open)``: the class and the opened thickness, which is
+    what the cell layer keeps drawing at a thread cell (the film the thread
+    runs through; 0 on bare ground), so no ice is drawn twice. ``wrap_y`` /
+    ``wrap_x`` open across a looped seam; off the grid is bare.
+    """
+    H = np.asarray(H_2d, dtype=float)
+    H_open = grey_opening(H, size=(2, 2), cval=0.0, mode=[
+        'wrap' if wrap else 'constant' for wrap in (wrap_y, wrap_x)])
+    rec = _sanitized_receivers(rec_in)
+    routed = (rec != np.arange(H.size)).reshape(H.shape)
+    cells = ((H > 0.0) & routed & (alpha_g * H < width_cells * cell)
+             & (H_open < _THREAD_SHARE * H))
+    if channel is not None:
+        cells = cells & np.asarray(channel, dtype=bool)
+    fed = np.zeros(H.size, dtype=bool)
+    fed[rec[cells.ravel()]] = True
+    cells = cells & ((H.ravel()[rec] > 0.0) | fed).reshape(H.shape)
+    return cells, H_open
+
+
+def _link_strips(rec_2d, H_2d, zs_2d, cells, nx, ny, Lx, Ly, alpha_g,
+                 oversample, hc_over_H=HC_OVER_H, profile=2.0, value=None):
+    """Rasterize the thread class as LINK STRIPS: one strip per cell of
+    ``cells``, from its node to its receiver's, ``W = alpha_g*H`` wide (linear
+    along the link, never under the subgrid's width floor), with a disc of
+    that width on the cell's node.
+
+    - Each strip node is moved towards the midpoint of its thickest thread
+      donor and its receiver (``_STRIP_RELAX`` passes), which takes the D8
+      staircase out of the string. A node has ONE position, so every link
+      still ends on its receiver's node and junctions stay closed.
+    - Onto a thread or bare ground a strip takes its receiver's width and
+      depth (a toe thins to nothing on the bare cell); into wide ice it keeps
+      its own, and the cell layer draws that ice.
+    - A link that wraps a looped seam is not drawn: column nx-1's right
+      neighbour is column 0, a cell beyond the last node, so the link lies off
+      the raster and the discs on its two nodes are all of it that shows. A
+      strip whose LAST link wraps onto bare ground therefore has no toe on the
+      map.
+
+    Returns ``(depth, surface)`` on the oversampled grid, as ``_trunk_ribbons``
+    does: the column depth, ``hc_over_H*H`` at the centreline and
+    ``1 - u**profile`` of it at the fraction ``u`` of the half-width (2.0 is
+    the closure's parabola), and ``zs_2d`` carried linearly along each link
+    (the flat source ice surface, which comes down to the bed at a toe). With
+    a per-cell ``value`` (e.g. ice speed) a third array is returned: the value
+    carried the same way, but HELD at the cell's own to the end of a link
+    whose receiver has none (bare ground, or a self-receiving outlet). Off the
+    strips the depth is 0 and the carried scalars an unset 0. ``hc_over_H`` is
+    the scalar datum or a per-cell field.
+    """
+    H = np.asarray(H_2d, dtype=float).ravel()
+    zs = np.asarray(zs_2d, dtype=float).ravel()
+    hc = np.broadcast_to(np.asarray(hc_over_H, dtype=float),
+                         np.shape(H_2d)).ravel()
+    in_class = np.asarray(cells, dtype=bool).ravel()
+    (dx_grid, dy_grid, nx_sub, ny_sub, dx_sub, dy_sub,
+     width_floor) = _subgrid(nx, ny, Lx, Ly, oversample)
+
+    rec = _sanitized_receivers(rec_2d)
+    nodes = np.arange(H.size)
+    # _thread_cells' class already holds to this; it guards direct callers
+    src = np.nonzero(in_class & (H > 0.0) & (rec != nodes))[0]
+    if src.size == 0:
+        blank = _rasterize_bands(None, None, nx_sub, ny_sub, dx_sub, dy_sub)
+        return blank if value is None else blank + (blank[0].copy(),)
+    rcv = rec[src]
+    rows, cols = np.divmod(nodes, nx)
+    xn = cols * dx_grid
+    yn = rows * dy_grid
+
+    def wraps(a, b):
+        return (_wraps_seam(xn[a] - xn[b], dx_grid)
+                | _wraps_seam(yn[a] - yn[b], dy_grid))
+
+    seam = wraps(rcv, src)
+    # each receiver's thickest thread donor: sort by receiver, then by
+    # thickness, and keep the last of every receiver's run
+    order = np.lexsort((H[src], rcv))
+    last = np.append(rcv[order][1:] != rcv[order][:-1], True)
+    up = np.full(H.size, -1)
+    up[rcv[order][last]] = src[order][last]
+    down = np.full(H.size, -1)
+    down[src[~seam]] = rcv[~seam]
+    # a node beside a seam stays put: its neighbour is across the map
+    mov = np.nonzero(in_class & (up >= 0) & (down >= 0))[0]
+    mov = mov[~wraps(up[mov], mov)]
+    xs, ys = xn.copy(), yn.copy()
+    for _ in range(_STRIP_RELAX):
+        xs[mov], ys[mov] = (
+            0.5 * xs[mov] + 0.25 * (xs[up[mov]] + xs[down[mov]]),
+            0.5 * ys[mov] + 0.25 * (ys[up[mov]] + ys[down[mov]]))
+
+    W = alpha_g * H
+    h1 = hc[src] * H[src]
+    w1 = np.maximum(W[src], width_floor)
+    bare = H[rcv] <= 0.0
+    # receiver's width and depth onto a thread or bare ground, its own into
+    # wide ice (the receiver's full column at the strip's width is a finger)
+    follows = in_class[rcv] | bare
+    links = dict(
+        x1=xs[src], y1=ys[src], x2=xs[rcv], y2=ys[rcv],
+        h1=h1, h2=np.where(follows, hc[rcv] * H[rcv], h1),
+        w1=w1, w2=np.where(follows, np.maximum(W[rcv], width_floor), w1))
+
+    def raster(z1, z2):
+        seg = {k: v[~seam] for k, v in dict(links, z1=z1, z2=z2).items()}
+        vert = dict(x=links['x1'], y=links['y1'], h=h1, w=w1, z=z1)
+        return _rasterize_bands(seg, vert, nx_sub, ny_sub, dx_sub, dy_sub,
+                                profile)
+
+    depth, surface = raster(zs[src], zs[rcv])
+    if value is None:
+        return depth, surface
+    value = np.asarray(value, dtype=float).ravel()
+    held = np.where(bare | (rec[rcv] == rcv), value[src], value[rcv])
+    return depth, surface, raster(value[src], held)[1]
 
 
 def _footprint_ice_surface(H_in, zb_in, rec_in, alpha_g, dy, dx,

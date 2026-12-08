@@ -179,16 +179,19 @@ supersampled 4×, Gaussian-de-staircased, hillshaded, and contoured, and the
 same preset:
 
 - draws ice across the claimed sub-grid valley width (`ice_extent='footprint'`);
+- draws a one-cell-wide glacier narrower than three cells at that width, as a
+  link strip (`trunk_display='strips'`; see below);
 - shades it as a depth-graded translucent veil (`ice_shading='veil'`), whose
   opacity is an S-curve in column depth, 50 % at half `ice_opaque_depth`
   (default 100 m) and opaque from it down, its steepness set by
   `ice_alpha_sharpness` (default 2, so 20 m of ice is 6 % opaque);
-- draws no trunk ribbons (`trunk_display='none'`);
+- draws no trunk ribbons (`trunk_display='ribbons'` asks for them);
 - hides nothing by thickness (`H_threshold=0`) — the veil already fades
   thin ice out, so a gate would only delete real glacierets;
 - smooths the ice outline by half a model cell (`ice_sigma_cells` defaults to
-  half the oversample: two sub-grid pixels at the default 4), which can erase a
-  glacier that occupies a single grid cell (`ice_sigma_cells=0` keeps it), and
+  half the oversample: two sub-grid pixels at the default 4), which can erase
+  ice that occupies a single grid cell and is not drawn as a link strip
+  (`ice_sigma_cells=0` keeps it), and
   outlines the current ice margin (`show_margin`, formerly `show_trimline`) —
   the ribbons only, when they are asked for; and
 - leaves connected-component removal off.
@@ -213,7 +216,45 @@ every frame of an animation put the same colour on the same depth;
 `ice_shading='flat'` restores a single opaque `ice_color`, and an explicit
 `ice_cmap` overrides both.
 
-`trunk_display='ribbons'` adds an optional layer over the veil. A **trunk**
+The footprint is filled at the model's nodes, so it reaches a neighbouring
+cell only where a glacier is wider than two cells. A narrower one would be
+drawn as its own cells, one cell wide whatever its width, and the outline
+smoothing would then take its diagonal steps and its ends: on a coarse grid
+most valley glaciers showed as dashes or not at all. `trunk_display` picks one
+extra layer for them: `'strips'` (the smooth preset's default), `'ribbons'`
+(below), or `'none'` (the raw preset's default) for the footprint alone.
+
+**Link strips** (`trunk_display='strips'`) draw those glaciers at their width.
+A cell gets a strip when:
+
+- its ice is a one-cell-wide string: no 2×2 block of ice at least half as
+  thick holds it, so it is neither part of a sheet nor of a thin film;
+- its claimed width `W = alpha_g*H` is under `strip_width_cells` cells
+  (default `3`, where the footprint's own width becomes right); and
+- it lies on a flow path: its receiver is icy, or such a cell drains into it.
+
+The strip runs from the cell to its receiver, `W` wide and never narrower than
+1.5 sub-grid pixels, and ends in a toe on bare ground. The cell layer keeps
+only the ice the string runs through, so nothing is drawn twice; wider ice,
+sheets and films are drawn as before. On a mode-D run only the model's channel
+cells get strips, because a sheet cell is a slab over its whole cell. A field
+with no receivers gets none. `strip_profile` (default `2`) shapes the ice
+column across a strip: `hc_over_H*H` at the centreline and `1 - u**strip_profile`
+of it at the fraction `u` of the half-width. `2` is the closure's parabola,
+whose mean is `H`; a larger value draws a flatter, fuller-looking glacier.
+Strips complete the footprint, so the presets choose them under
+`ice_extent='footprint'` alone (the cells extent and the raw preset draw
+none), and asking for `'strips'` with `ice_extent='cells'` is an error. On a
+looped axis, a strip whose last link
+wraps the seam onto bare ground has no toe on the map: the toe lies in the
+unseen cell between the map's two edges.
+
+```python
+m.plot.landscape(trunk_display='none')       # the footprint alone
+m.plot.landscape(strip_profile=4)            # fuller strips
+```
+
+`trunk_display='ribbons'` draws trunk ribbons over the veil instead. A **trunk**
 cell is any icy cell downstream of one whose claimed width
 `W = alpha_g*H` already spans `trunk_width_cells` grid cells (default `1.0`,
 the width the grid can just resolve), the class carried along the receivers to
@@ -222,8 +263,7 @@ are traced and drawn at their true width, at a minimum opacity of
 `trunk_alpha` (deep ice keeps the depth ramp's own higher value), over a
 veil built from the sub-resolution ice that is left. Raise
 `trunk_width_cells` to reserve the ribbons for the widest glaciers. They are
-off by default: the footprint already draws the carve's cross-section wherever
-a glacier spans more than about two cells, and on sheet runs the ribbons drew
+off by default: on sheet runs the ribbons drew
 rings, because their trunk class reads sheet ice as channel.
 
 For inspection use `style='raw'`. It selects `field='bedrock+ice'` with flat
@@ -249,8 +289,8 @@ m.plot.animate_landscape(fps=10, frames=slice(-20, None))
 ```
 
 `H_threshold` gates width-mean H in meters; `area_threshold` gates upstream
-area in m². Both apply to footprint and ribbon sources. `min_ice_cells` cleans
-the combined veil/ribbon mask once, so connected parts count as one glacier.
+area in m². Both apply to footprint, strip and ribbon sources. `min_ice_cells` cleans
+the combined veil/strip/ribbon mask once, so connected parts count as one glacier.
 With `ice_smoothing='field'`, the veil retains thickness near the threshold
 until the smoothed field is thresholded; ribbon-source gating is separate.
 `sigma_cells` and `ice_sigma_cells`
@@ -317,7 +357,8 @@ copied from the upstream cell, not solved from their own flux. A run with
 speeds are approximate, and so are those of a run that needs the closure
 rows but did not save them (the default); `ice_speed` warns in both cases. In the
 footprint view each pixel takes the speed of the source
-cell whose ice surface it shows. `trunk_display='ribbons'` draws trunk
+cell whose ice surface it shows, and a link strip carries the speed along its
+link. `trunk_display='ribbons'` draws trunk
 ribbons, each carrying the speed of the
 cells along its path.
 
@@ -365,10 +406,26 @@ The standalone driver builds `m.ds_out` as an **in-memory xarray Dataset**; a
 normal run does not create a Zarr store. The convenience attributes below are
 NumPy views of that dataset and have shape `(time, y, x)` unless noted.
 
+**Frame timing.** A saved frame is captured after a step's solve but before that
+step's change to the topography is committed. Every frame but the last therefore
+pairs the topography (`topography__elevation`: the bed in modes B, C and D, the
+ice surface in mode A) at its time label with every other row (`H`, the fluxes,
+area, erosion, rebound, sediment, mode D's class) one model step (`dt`) later,
+at any output cadence. The last frame, when the run saves its final time
+(`nt_out` of 2 or more), has no step of its own: it repeats the last step's rows
+with the final topography, so it is the run's coherent end state, and its
+topography and `H` are the ones `m.restart_state()` returns (the state also
+carries what no frame holds, such as the plate's and the damping's memory). With
+`nt_out=1` the only frame is frame 0. With a frame every step the last two `H`
+frames are equal by construction; no step is lost, and a restart continues the
+run exactly ({ref}`restarting-a-run`). So on every frame but the last, `z_out`
+in modes B, C and D (the bed plus hc·`H`) mixes the two times, and in mode A
+`zb_out` (the stored bed) is a step ahead of `z_out`.
+
 | attribute | `ds_out` variable | meaning |
 |---|---|---|
 | `z_out` | reconstructed or `topography__elevation` | ice-surface elevation `zs` |
-| `zb_out` | `topography__elevation` in B/C; `glacial_spl__bedrock_surface` in A | channel-floor bed elevation |
+| `zb_out` | `topography__elevation` in B/C/D; `glacial_spl__bedrock_surface` in A | channel-floor bed elevation |
 | `H_out` | `glacial_spl__ice_thickness` | width-mean ice thickness |
 | `area_out` | `glacial_flow__area` | upstream drainage area |
 | `Qg_out` | `glacial_flow__ice_flux` | ice flux |
@@ -418,6 +475,13 @@ eps-filled surface (the deterministic labeling both multi-receiver producers
 reuse), and may disagree with the MFD largest-weight graph. The mass-carrying
 fields -- `area_out`, `Qg_out`, `Qf_out` and everything the kernels compute --
 use the full weighted graph and are unaffected.
+
+`extract_channel` and the basin histories (`largest_basins`,
+`largest_basins_history`) walk a trunk from its outlet up the primary-receiver
+tree, at each node to the donor with the largest upstream count on that tree;
+`extract_channel(outlet=...)` starts the walk at a node you choose. Under
+single-flow routing this is the walk up the largest drainage area, node for
+node. A frame whose receivers hold a cycle raises `ValueError`.
 
 Mode B/C stores the bed as `topography__elevation` and reconstructs the ice
 surface as `z = zb + hc_over_H*H`. Mode A stores the ice surface as topography
@@ -473,7 +537,13 @@ These files use Python pickle. **Load only files you trust:** unpickling can
 execute code before SIIM can validate the decoded object. The validation
 detects incompatible SIIM state; it is not a security sandbox.
 
-The saved parameter dictionary preserves the user's original inputs. External
+The saved parameter dictionary preserves the user's original inputs. `load`
+rebuilds the model from it under the loading version's defaults, so a key the
+run left unset takes this version's value: a mode-C run saved by 0.10.1
+without `widening_rate` or `trunk_surface` reloads reporting
+`widening_rate=15` and `trunk_surface=False`, though its outputs were made at
+3 with the trunk surface on. The stored outputs are unchanged, and `load`
+warns when the saving version differs. External
 resources referenced there, such as an initial-topography CSV path, are not
 embedded automatically and must still be available when the model is rebuilt.
 Reloaded compatible runs carry their dataset, convenience arrays, and plotter,

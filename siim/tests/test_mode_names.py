@@ -163,21 +163,21 @@ def test_siim2d_mode_C_equals_bare_default_bit_for_bit():
 # --- Mode-C standard defaults (trunk_surface / widening_rate) and the damping --
 
 def test_mode_C_standard_defaults_resolve(both_drivers):
-    """Mode C (mode B + carve — including the bare 2D default) turns the mode-C
-    standard ON: trunk_surface, widening_rate 3.0, and the mode-B/C damping
-    (the adaptive preset)."""
+    """Mode C (mode B + carve — including the bare 2D default) resolves the
+    mode-C standard: trunk_surface OFF (since 2026-11-20), widening_rate 15 (3 until 2026-12-01),
+    and the mode-B/C damping (the adaptive preset)."""
     if both_drivers == 'xsimlab':
         pytest.skip('construction-time defaults; the xsimlab arm patches the B/C damping to the adapter\'s')
     for cfg in ({**_SMALL_2D, 'mode': 'C'}, _SMALL_2D):   # explicit C and bare default
         m = siim2d(cfg)
         assert m.mode == 'B' and m.carve_width is True
-        assert m.trunk_surface is True
+        assert m.trunk_surface is False   # gate: the mode-C standard turned it off (Eric, 2026-11-20)
         # gate: the B/C default damping moved from routing_relax 0.5 (removed) to the
         # adaptive_capped preset (decisions/2026-11-04-bc-damping-omega-passes.md, private),
         # then to the adaptive preset (Eric, 2026-11-05)
         assert (m.inner_damping, m.inner_passes) == ('adaptive', 1)
         assert m.inner_relax == pytest.approx(0.2)
-        assert m.widening_rate == 3.0
+        assert m.widening_rate == 15.0   # gate: the mode-C default widening rate 3 -> 15 (Eric, 2026-12-01, the c7 V valley)
 
 
 @pytest.mark.pin

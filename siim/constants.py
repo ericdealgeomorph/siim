@@ -146,13 +146,50 @@ FOOTPRINT_FROM_H = False
 # c6's frozen 1 km beds (2026-11-19) the H form fits best near f = 3.2 in
 # mode C; mode B with D8 does not calibrate on the massif.
 FOOTPRINT_WIDTH_FACTOR = 1.0
-# Level-scheduled parallel mode-B erosion: the
-# eroder dependency is a DAG depth, so topological levels run in order with
-# prange inside each — BIT-FOR-BIT identical to the serial walk at any thread
+# Parallel mode-B erosion: the eroder dependency is a DAG depth, so
+# topological levels run in order with prange inside each (D-inf and MFD;
+# single flow runs independent subtrees, schedule below) — BIT-FOR-BIT identical to the serial walk at any thread
 # count (pinned by test_parallel_erode). Default ON (Eric, 2026-07-07; it is
 # purely a scheduling change — SFR coulomb steps measured -43%). False = the
 # serial eroder, for single-core environments or debugging thread issues.
 PARALLEL_ERODE = True
+# The parallel_erode schedule. Single flow runs the joint walk and the eroder
+# on independent subtrees: a serial trunk, then bins of at most
+# max(ny*nx // PARALLEL_SUBTREE_DIVISOR, PARALLEL_SUBTREE_MIN) nodes. Under
+# D-inf and MFD the effective-receiver eroder runs a drainage level of fewer
+# nodes than PARALLEL_ERODE_LEVEL_MIN serially (a fork/join costs more than
+# the level); their joint walk stays serial. Scheduling only: any cutoff and
+# any positive divisor gives the serial result bit for bit
+# (test_parallel_erode runs the two cutoffs and PARALLEL_SUBTREE_MIN at 0).
+# Measured on a 10-core M4 at 201 x 201 under TBB (ED-365). run_modeB_kernel
+# passes them to the kernels.
+PARALLEL_ERODE_LEVEL_MIN = 384
+PARALLEL_ERODE_LEVEL_MIN_COULOMB = 96
+PARALLEL_SUBTREE_DIVISOR = 64
+PARALLEL_SUBTREE_MIN = 128
+# Solver warm starts (1D and 2D; Eric, 2026-11-21). On, the ice-thickness
+# Newtons start from the previous H: the mode-B walk closures (1D, 2D SFR and
+# D-inf) from the incoming H, lifted by WARM_LIFT; 1D mode A's Coulomb H from
+# the previous step's; the Coulomb erosion's inner H solve from the previous
+# residual's (in 2D the first one from the walk's H, single flow and the
+# effective-receiver eroder). 1D Coulomb's erosion Newton also starts from
+# z_o - E_prev*dt.
+# Each keeps its cold stopping rule, so results move only within solver
+# tolerance; a guess outside the solver's bracket or safe interval is dropped
+# for the cold start. False = the cold path, bit for bit.
+WARM_START = True
+# The mode-B closures' warm guess lifts the previous H by this fraction of its
+# height above the H = max(0, -a) wall, so that it lands on the root's upper
+# side, from which Newton on these convex residuals descends monotonically; a
+# lifted guess with f < 0 is dropped for the cold start (one residual spent;
+# two for Coulomb, which tries the previous H itself first).
+# Compiled into the cached kernels: clear the numba cache after changing it.
+WARM_LIFT = 1e-2
+# The fluvial-only step (1D and 2D; mode B, and in 2D single-flow routing): a
+# run in which no ice can form (zELA above the bed every step) skips every ice
+# pass and reproduces the stock run bit for bit, faster. The run raises
+# ValueError if the bed rises above zELA. False = the stock step.
+FLUVIAL_ONLY = False
 COULOMB_CLAMP = 1e-12          # regularized-Coulomb H-solver: min relative gap from the pole
 DEFAULT_SLIDING_LAW = 'power'  # 'eff-exp', 'power', or 'coulomb' (every front-end default)
 SLIDING_LAWS = ('eff-exp', 'power', 'coulomb')   # the accepted sliding_law values
@@ -316,13 +353,15 @@ DEFAULT_MODE_2D = 'C'
 
 # --- Mode-C standard defaults -----------------------------------------------
 # Mode C (mode B + sub-grid width carving — siim's flagship carved mode)
-# defaults trunk-surface routing ON, so a standard carved run converges trunk
-# flow onto the centerline (honest cross-section flux). Plain mode B (no carve)
-# and mode A keep it OFF. siim2d and the fastscape facade (glacial_processes)
+# defaults trunk-surface routing OFF since 0.11.0 (decisions/2026-11-20-trunk-
+# surface-off.md): against MinSIA, the 1D runs and iSOSIA's V valley it did
+# nothing, hurt, or was matched by recalibrating ce; it is deprecated and will
+# be removed. Every mode now resolves it OFF; the sentinel and this constant
+# stay until the removal. siim2d and the fastscape facade (glacial_processes)
 # both resolve the sentinel with mode_c_standard() after mode normalization; an
 # explicit user value always wins. siim2d damps modes B, C and D with
 # MODE_BCD_INNER_DAMPING (below).
-MODE_C_TRUNK_SURFACE = True
+MODE_C_TRUNK_SURFACE = False
 
 
 def mode_c_standard(is_mode_c):
@@ -412,10 +451,16 @@ def normalize_flow_routing(value, name='flow_routing'):
 # cell's carve-erosion (E_widening) over the centerline incision (E_c), as a
 # fraction of E_c (dimensionless). 0 = no net widening (footprint eaten at the
 # centerline rate); 1 = widen at the centerline rate (E_widening = 2*E_c);
-# 3 (the default) = E_widening = 4*E_c; None / inf / 'inf' / 'infinity' =
-# instant U-imposition. The carve kernel multiplies E_c by (1 + eta) =
-# E_widening/E_c.
-DEFAULT_WIDENING_RATE = 3.0
+# None / inf / 'inf' / 'infinity' = instant U-imposition. The carve kernel
+# multiplies E_c by (1 + eta) = E_widening/E_c.
+# Defaults (Eric, 2026-12-01): 15 for mode C (was 3), 1 for mode D (mode D's own,
+# MODE_D_WIDENING_RATE), each from the V valley of Liebl et al. (2023) Exp 2 posed
+# as iSOSIA ran it (glacial_model_paper's c7, fig 17; Coulomb, OG3 router for C):
+# the floor-lowering calibration against iSOSIA puts mode C at erodibility scale
+# 0.2, flat in eta over 0-100 (34 %), eta 15 then chosen for the trough's width;
+# mode D at 0.4, eta 1 (14 %).
+DEFAULT_WIDENING_RATE = 15.0
+MODE_D_WIDENING_RATE = 1.0
 
 
 def widening_factor_from_rate(value):
@@ -510,6 +555,14 @@ MODE_BCD_INNER_DAMPING = 'adaptive'
 # routing device) outside mode D, whose valley <-> sheet map fades each where
 # the other applies. Windows wrap on looped axes and truncate at non-looped edges.
 ROUTING_FILTER_FACTOR = 0.0
+
+# Overtopping-gated router surface, opt-in; the ruled mode-C setting of 2026-11-27 (siim._core.overtopping; guide: configuring_a_run).
+OVERTOPPING_ROUTER = False
+OVERTOPPING_SIGMA_LENGTH = 1500.0
+OVERTOPPING_SIGMA_MIN_CELLS = 4.0
+OVERTOPPING_RADIUS = 10000.0
+OVERTOPPING_BAND = (1.5, 3.0)
+OVERTOPPING_TRUNCATE = 4.0
 
 # --- Valley <-> sheet devices (mode D) ---------------------------------------
 # Five valley devices assume the routing string carries the WHOLE glacier with
@@ -696,7 +749,7 @@ def resolve_mfd_exponent(value, finite=False):
         return math.inf
     return p
 
-# --- Fabricated trunk-surface routing (mode B/C, opt-in `trunk_surface`) ------
+# --- Fabricated trunk-surface routing (mode B/C, opt-in `trunk_surface`; deprecated, off by default) ---
 # The trunk-surface provider routes (the router graph ONLY; FIREWALL: see
 # siim._core.driver) on a fabricated ice surface
 # with a LINEAR cross-valley dip toward the centerline, so flow converges onto

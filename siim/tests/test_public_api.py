@@ -49,6 +49,8 @@ def test_glacial_processes_assembles(mode, carve, citizen_slot):
     assert ov['law'] is F.GlacialLaw
     assert 'glacial_spl' in ov and 'init_topography' in ov
     assert ('surf2erode' in ov) is citizen_slot
+    # mode B/C diffuse the post-uplift bed, mode A its state surface (since 0.11.0)
+    assert ov['diffusion'] is (F.GlacialHillslopeDiffusion if citizen_slot else F.HillslopeDiffusion)
     # And it builds a real xsimlab model the way siim2d does.
     model = basic_model.drop_processes(['spl', 'drainage']).update_processes(ov)
     assert 'glacial_spl' in model and 'glacial_flow' in model
@@ -97,15 +99,16 @@ def test_siim2d_uses_the_helper():
 
 
 @pytest.mark.parametrize("kw,surf2erode", [
-    (dict(mode='C'), 'TrunkSurfaceToErode'),                     # the mode-C standard
-    (dict(mode='C', trunk_surface=False), 'GlacialSurfaceToErode'),  # explicit opt-out
+    # gate: the mode-C standard's trunk surface is off since 2026-11-20 (Eric)
+    (dict(mode='C'), 'GlacialSurfaceToErode'),                   # the mode-C standard (off)
+    (dict(mode='C', trunk_surface=True), 'TrunkSurfaceToErode'),  # explicit opt-in
     (dict(mode='B'), 'GlacialSurfaceToErode'),                   # plain B: standard off
-    (dict(mode='B', carve=True), 'TrunkSurfaceToErode'),         # B + carve IS mode C
+    (dict(mode='B', carve=True), 'GlacialSurfaceToErode'),       # B + carve IS mode C
     (dict(mode='B', trunk_surface=True), 'TrunkSurfaceToErode'),  # explicit opt-in
 ])
 def test_glacial_processes_resolves_mode_C_standard(kw, surf2erode):
-    """The facade resolves trunk_surface=None by siim2d's rule (on for mode B +
-    carve, off otherwise); an explicit value wins."""
+    """The facade resolves trunk_surface=None by siim2d's rule (off in every
+    mode since 2026-11-20); an explicit value wins."""
     assert F.glacial_processes(**kw)['surf2erode'] is getattr(F, surf2erode)
 
 
