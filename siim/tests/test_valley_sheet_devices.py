@@ -389,7 +389,8 @@ def test_router_devices_coexist_fabricate_blend_filter(monkeypatch):
         np.testing.assert_array_equal(H_in, H * (1.0 - s))
         np.testing.assert_array_equal(rec['routed'][k], out)
         np.testing.assert_array_equal(rec['accumulated'][k], dyn)
-        np.testing.assert_array_equal(rec['diffused'][k], dyn)
+        # gate: the hillslope diffusion acts on the post-uplift bed since 0.11.0 (Eric, 2026-11-20), not on zb + hc*H
+        np.testing.assert_array_equal(rec['diffused'][k], rec['kernel_zb'][k].reshape(shape))
         entering = np.zeros(shape) if k == 0 else m.H_out[k - 1]
         np.testing.assert_array_equal(rec['kernel_H'][k].reshape(shape), entering)
         np.testing.assert_array_equal(rec['transect_H'][k].ravel(), rec['kernel_H'][k])

@@ -41,11 +41,15 @@ On import, SIIM sets Numba's threading-layer priority
 (`NUMBA_THREADING_LAYER_PRIORITY="tbb workqueue omp"`, through
 `os.environ.setdefault`): Numba runs its TBB layer when it can load the TBB
 library, and its own `workqueue` layer otherwise. Results are bit-for-bit the
-same on either layer. TBB is faster: the level-scheduled eroder
-(`parallel_erode`) opens one parallel region per drainage level, and TBB starts
-each one several times more cheaply. Under MFD routing, mode D's default, the
+same on either layer. TBB is faster: under D-inf and MFD routing the parallel eroder
+(`parallel_erode`) opens one parallel region for each drainage level large
+enough to gain from it (with `slope_normalise`, their default, smaller levels
+run serially), and TBB starts
+each one several times more cheaply (single-flow routing opens only a few a
+step: one for each pass of the ice-thickness walk and one for the eroder). Under MFD routing, mode D's default, the
 parallel eroder is on by default only under TBB (see `parallel_erode` in {doc}`../guides/parameter_reference`). On
-Apple silicon the eroder's per-level loops use as many threads as the Mac has
+Apple silicon the eroder's parallel loops (and under single-flow routing the
+ice-thickness walk's) use as many threads as the Mac has
 performance cores; every other parallel kernel uses Numba's full thread count.
 On a 4 + 6 core laptop with TBB, a 101 x 101 grid steps 1.3-1.9x faster in
 modes B and C and 1.1-1.4x faster in mode D than release 0.9.10 did.

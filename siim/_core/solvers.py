@@ -20,7 +20,7 @@ import math
 import numba
 import numpy as np
 
-from ..constants import RHO_ICE_G, cg_prefactor
+from ..constants import RHO_ICE_G, WARM_LIFT, cg_prefactor
 
 # Sliding-law dispatch codes for the law_code skeleton kernels (one real-file
 # @njit kernel per mode x routing branches on these; per-law physics lives in
@@ -63,61 +63,112 @@ def _solve_ice_thickness_power_analytical(D, lambda_p):
         x = 0.0
     return math.sqrt(x)
 
+@numba.njit(cache=True, inline='always')
+def _bracketed_H_step(H, R, dR, lo, hi):
+    """One step of the Coulomb thickness solvers' bracketed Newton, on a
+    residual ``R`` that is negative below the root and positive above it: the
+    sign of ``R`` moves that end of ``(lo, hi)`` to ``H``; the Newton step is
+    taken when it lands strictly inside, else the midpoint. Returns
+    ``(H, lo, hi, done)``, ``done`` once the bracket has closed to adjacent
+    floats."""
+    if R > 0.0:
+        hi = H
+    else:
+        lo = H
+    if dR > 0.0:
+        H_new = H - R / dR
+        if lo < H_new < hi:
+            return H_new, lo, hi, False
+    mid = 0.5 * (lo + hi)
+    return mid, lo, hi, mid == lo or mid == hi
+
+
 @numba.njit(cache=True)
-def _solve_ice_thickness_coulomb(D, a, lambda_c, clamp, tol=1e-12, max_iter=100):
+def _solve_ice_thickness_coulomb_K(K, H_max, lambda_c, clamp, tol=1e-12,
+                                   max_iter=100, H0=np.nan):
+    """Pole-free bracketed polynomial Newton for
+    ``H^5 * (H + lambda_c / (1 - (H/H_max)^3)) = K`` in ``(0, H_safe)`` —
+    equivalent to ``H * (H + lambda_c / (1 - a*H^3))^(1/5) = D`` with
+    ``K = D^5``, ``H_max = a^(-1/3)``, with zero ``pow()`` calls in the loop.
+
+    Multiplying through by the cancellation-free pole factor
+    ``q = 1 - u^3 = (1 - u)*(1 + u + u^2)`` (``u = H / H_max``) yields the
+    smooth polynomial ``R(H) = (H^6 - K)*q + lambda_c*H^5 = 0``, strictly
+    increasing on ``(0, min(H_max, K^(1/6)))`` and strictly positive above the
+    root. Converges quadratically in 1-4 iterations to a residual
+    ``|H*g^(1/5) - D|`` of about ``0.8 * tol * D`` (relative at every D, so
+    inside ``tol * max(D, 1)``).
+
+    ``clamp``: the bracket's upper end is ``H_safe = (1 - clamp)*H_max``, so H
+    stays short of the pole. ``H0`` (NaN = cold) inside ``(0, H_safe)`` starts
+    the Newton there; the stopping rule is unchanged, so the root moves only
+    within ``tol``.
+    """
+    if K <= 0.0 or H_max <= 0.0:
+        return 0.0
+    inv_Hm = 1.0 / H_max
+    H_safe = (1.0 - clamp) * H_max
+
+    lo = 0.0
+    hi = H_safe
+    if 0.0 < H0 < H_safe:
+        H = H0
+    else:
+        Hm2 = H_max * H_max
+        Hm5 = Hm2 * Hm2 * H_max
+        Hm6 = Hm5 * H_max
+        if K > Hm6 and lambda_c > 0.0:
+            # Pole-near zero-pow estimate: q ~ lambda_c*H_max^5 / (K - H_max^6)
+            q_est = lambda_c * Hm5 / (K - Hm6)
+            if q_est < 0.7:
+                u_est = 1.0 - q_est * (1.0 / 3.0 + q_est * (1.0 / 9.0))
+                if u_est < 0.5:
+                    u_est = 0.5
+                H = u_est * H_max
+            else:
+                H = 0.5 * H_max
+        else:
+            H = K ** (1.0 / 6.0)
+            if H >= H_safe:
+                H = 0.5 * H_max
+        if H >= H_safe:
+            H = 0.999 * H_safe
+
+    # |H*g^(1/5) - D| ~= |R| / (5 * q * D^4); 4*tol*K <= 0.8 * 5*D^4*tol*max(D,1)
+    tol_K = 4.0 * tol * K
+    for _ in range(max_iter):
+        u = H * inv_Hm
+        one_m_u = 1.0 - u
+        q = one_m_u * (1.0 + u + u * u)
+        H2 = H * H
+        H4 = H2 * H2
+        H5 = H4 * H
+        H6 = H5 * H
+        diff = H6 - K
+        R = diff * q + lambda_c * H5
+        if abs(R) <= tol_K * q:
+            return H
+        dR = 6.0 * H5 * q + (3.0 * u * u * inv_Hm) * (-diff) + 5.0 * lambda_c * H4
+        H, lo, hi, done = _bracketed_H_step(H, R, dR, lo, hi)
+        if done:
+            return H
+    return H
+
+
+@numba.njit(cache=True)
+def _solve_ice_thickness_coulomb(D, a, lambda_c, clamp, tol=1e-12, max_iter=100,
+                                 H0=np.nan):
     """Solve H*(H + lambda_c/(1 - a*H^3))^(1/5) = D for H in (0, H_max).
     a = (rho_g*g*S / tau_c)^3, pole at H = H_max = a^(-1/3) (tau = tau_c).
 
-    Uses Newton + line-search bisection with a *residual-based* exit criterion
-    (``|f|`` < tol * D). A step-based criterion is unsafe here because near the
-    pole fp diverges, so dH -> 0 even when f is still large, and Newton will
-    exit prematurely with a spurious H. Residual-based guarantees we actually
-    satisfy the equation.
-
-    clamp: minimum relative gap from the pole (1e-12 default) that the line
-    search maintains. Prevents 1-a*H^3 underflowing to 0 in double precision.
+    Delegates to the pole-free polynomial Newton :func:`_solve_ice_thickness_coulomb_K`.
     """
     if D <= 0.0 or a <= 0.0:
         return 0.0
-
-    H_max  = (1.0 / a) ** (1.0 / 3.0)
-    H_safe = (1.0 - clamp) * H_max            # strict upper bound on H
-
-    # Initial guess: no-sliding-correction estimate, clipped into (0, H_safe).
-    H = D ** (5.0 / 6.0)
-    if H >= H_safe or H <= 0.0:
-        H = 0.5 * H_max
-
-    f_tol = tol * D if D > 1.0 else tol
-    for _ in range(max_iter):
-        H2    = H * H
-        H3    = H2 * H
-        denom = 1.0 - a * H3                  # > 0 by line-search invariant
-
-        g  = H + lambda_c / denom
-        gp = 1.0 + 3.0 * a * lambda_c * H2 / (denom * denom)
-
-        g_pow = g ** 0.2                      # g^(1/5)
-        f  = H * g_pow - D
-        if abs(f) < f_tol:
-            return H                          # residual-based convergence
-        fp = g_pow * (1.0 + 0.2 * H * gp / g)
-
-        dH = f / fp
-        # Line search: halve until H_new in (0, H_safe). Near the pole, fp
-        # diverges and dH naturally shrinks, so this rarely fires after the
-        # first few iterations.
-        alpha = 1.0
-        H_new = H - dH
-        while H_new >= H_safe or H_new <= 0.0:
-            alpha *= 0.5
-            if alpha < 1e-15:
-                return H                      # below floating-point resolution
-            H_new = H - alpha * dH
-
-        H = H_new
-
-    return H
+    D2 = D * D
+    K = D2 * D2 * D
+    H_max = (1.0 / a) ** (1.0 / 3.0)
+    return _solve_ice_thickness_coulomb_K(K, H_max, lambda_c, clamp, tol, max_iter, H0)
 
 @numba.njit(cache=True, inline='always')
 def _bracketed_newton_step(zik, f, df, lo, hi, epsilon):
@@ -271,9 +322,10 @@ def _solver_nonlinear_dinf(zo_i, n_rec, receivers_i, weights_i, lengths_i,
 
 @numba.njit(cache=True)
 def _F_and_dF_coulomb(zik, zio, zr, Qg, A_pre, ell, t,
-                       cg, rho_g_g, tau_c, lambda_c, dx, clamp):
+                       cg, rho_g_g, tau_c, lambda_c, dx, clamp, H0=np.nan):
     """Residual F(zik) and analytical total derivative dF/dz for the
-    regularized Coulomb erosion law.
+    regularized Coulomb erosion law, and the H it solved (NaN where none; the
+    next residual's warm start ``H0``, NaN = the cold guess).
 
     The rheology factor R*(H+R)^(-3/5) is evaluated via the H-eq substitution::
 
@@ -294,15 +346,20 @@ def _F_and_dF_coulomb(zik, zio, zr, Qg, A_pre, ell, t,
     """
     dz = zik - zr
     if dz <= 0.0:
-        return zik - zio, 1.0
+        return zik - zio, 1.0, np.nan
     S = dz / dx
-    # D = (Qg/(cg*S^3))^(1/5). With kt inside cg there is no explicit kt
-    # factor; Qg in m^3/yr, cg in m^-3/yr.
-    D = (Qg / (cg * S ** 3)) ** 0.2
-    a = (rho_g_g * S / tau_c) ** 3
-    H = _solve_ice_thickness_coulomb(D, a, lambda_c, clamp)
+    # K = D^5 = Qg/(cg*S^3), H_max = tau_c/(rho_g_g*S). With kt inside cg there
+    # is no explicit kt factor; Qg in m^3/yr, cg in m^-3/yr. Solving directly in
+    # (K, H_max) avoids both (1/a)^(1/3) and every pow() inside the inner loop.
+    S3 = S * S * S
+    K = Qg / (cg * S3)
+    H_max = tau_c / (rho_g_g * S)
+    H = _solve_ice_thickness_coulomb_K(K, H_max, lambda_c, clamp, H0=H0)
     if H <= 0.0:
-        return zik - zio, 1.0
+        return zik - zio, 1.0, np.nan
+
+    D = K ** 0.2
+    a = (rho_g_g * S / tau_c) ** 3
 
     # Rheology factor M = (D/H)^2 * (1 - H^6/D^5).
     H_over_D = H / D
@@ -313,8 +370,8 @@ def _F_and_dF_coulomb(zik, zio, zr, Qg, A_pre, ell, t,
     one_minus_H6_D5 = 1.0 - H6_D5
     M = D_H_2 * one_minus_H6_D5
     if M <= 0.0:                                # match the D-inf twin's guard
-        return zik - zio, 1.0                  # (M**ell NaN / dG_dz 1/M pole; m12)
-    G = A_pre * M ** ell
+        return zik - zio, 1.0, H               # (M**ell NaN / dG_dz 1/M pole; m12)
+    G = A_pre * (M if ell == 1.0 else M ** ell)
     dz_t = dz ** t
     F = zik - zio + G * dz_t
 
@@ -336,12 +393,13 @@ def _F_and_dF_coulomb(zik, zio, zr, Qg, A_pre, ell, t,
     if dF < 1.0:
         dF = 1.0                                # physical lower bound
 
-    return F, dF
+    return F, dF, H
 
 @numba.njit(cache=True)
 def _solver_glacial_coulomb(zio, zr, Qg, A_pre, ell, t,
                                 cg, rho_g_g, tau_c, lambda_c, dx, clamp,
-                                epsilon=1e-8, max_iter=50):
+                                epsilon=1e-8, max_iter=50, z0=np.nan,
+                                warm_H=False, H_init=np.nan):
     """Bracketed scalar Newton on zik in ``[zr, zio]``, using the analytical
     total derivative (see _F_and_dF_coulomb) and the stopping rule of the
     power-law solvers (:func:`_bracketed_newton_step`) at the absolute
@@ -350,6 +408,12 @@ def _solver_glacial_coulomb(zio, zr, Qg, A_pre, ell, t,
     so ``|F|`` bounds the error, and the bracket replaces the Armijo
     ``|F|``-decrease backtracking of the step-size rule it replaced (ED-270).
     One H-solve per residual.
+
+    Warm starts (the model's ``warm_start``; the defaults are the cold path):
+    ``z0`` (NaN = cold) starts the Newton there when it lies strictly inside
+    the bracket; ``warm_H`` starts each inner H solve from the previous
+    residual's H (and the first from ``H_init`` when given). The stopping rule
+    is unchanged, so either moves the result only within the tolerance.
     """
     if zio <= zr:
         return zio
@@ -357,9 +421,13 @@ def _solver_glacial_coulomb(zio, zr, Qg, A_pre, ell, t,
     lo = zr
     hi = zio
     zik = zio
+    if lo < z0 < hi:
+        zik = z0
+    H = H_init if warm_H else np.nan
     for _ in range(max_iter):
-        F, dF = _F_and_dF_coulomb(zik, zio, zr, Qg, A_pre, ell, t,
-                                   cg, rho_g_g, tau_c, lambda_c, dx, clamp)
+        F, dF, H = _F_and_dF_coulomb(zik, zio, zr, Qg, A_pre, ell, t,
+                                     cg, rho_g_g, tau_c, lambda_c, dx, clamp,
+                                     H0=H if warm_H else np.nan)
         zik, lo, hi, done = _bracketed_newton_step(zik, F, dF, lo, hi, tol)
         if done:
             return zik
@@ -407,8 +475,16 @@ def _diag_solve_eff_exp_H_newton(a, C, tol=1e-12, max_iter=60):
         H = 0.0
     return H
 
+@numba.njit(cache=True, inline='always')
+def _warm_lift(H0, H_min):
+    """The mode-B closures' warm guess: the previous ``H0`` lifted by
+    ``constants.WARM_LIFT`` of its height above the ``H_min`` wall, toward the
+    root's upper side, from which Newton on these convex residuals descends
+    monotonically. NaN (a cold call) stays NaN and fails every range test."""
+    return H0 + WARM_LIFT * (H0 - H_min)
+
 @numba.njit(cache=True)
-def _diag_solve_power_H_newton(a, K_p, lambda_p2, tol=1e-12, max_iter=80):
+def _diag_solve_power_H_newton(a, K_p, lambda_p2, tol=1e-12, max_iter=80, H0=np.nan):
     """Solve H^4 * (H^2 + lambda_p^2) * (H + a)^3 = K_p for H > max(0, -a).
     K_p = Q_g * dx^3 / cg, lambda_p2 = lambda_p^2. f is strictly increasing on
     the admissible interval, so Newton + bisect-on-bad-step converges."""
@@ -423,6 +499,15 @@ def _diag_solve_power_H_newton(a, K_p, lambda_p2, tol=1e-12, max_iter=80):
             H = H1
     else:
         H = -a + max(1e-6, K_p ** (1.0 / 9.0))
+    # Warm start (H0 NaN = cold): the cold start sits above the root (f >= 0
+    # there), so a lifted previous H between the wall and it is tried first;
+    # f < 0 at it falls back to the cold start (one residual spent).
+    H_cold = H
+    H_min = -a if a < 0.0 else 0.0
+    Hw = _warm_lift(H0, H_min)
+    trial = H_min < Hw < H_cold
+    if trial:
+        H = Hw
 
     for _ in range(max_iter):
         ha = H + a
@@ -436,6 +521,11 @@ def _diag_solve_power_H_newton(a, K_p, lambda_p2, tol=1e-12, max_iter=80):
         ha3 = ha2 * ha
         g = H4 * (H_sq + lambda_p2)                       # H^6 + lambda_p^2 H^4
         f = g * ha3 - K_p
+        if trial:
+            trial = False
+            if f < 0.0:                                   # below the root: cold
+                H = H_cold
+                continue
         gp = 2.0 * H3 * (3.0 * H_sq + 2.0 * lambda_p2)    # g'(H)
         fp = gp * ha3 + g * 3.0 * ha2
         if fp <= 0.0:
@@ -453,94 +543,152 @@ def _diag_solve_power_H_newton(a, K_p, lambda_p2, tol=1e-12, max_iter=80):
         H = 0.0
     return H
 
+@numba.njit(cache=True, inline='always')
+def _coulomb_joint_R(H, a, K_c, lambda_c, beta, H_pole, Hp_plus_a):
+    """The joint Coulomb closure with its pole multiplied out, and its
+    derivative, at ``H``: ``R = (W*H - K_c)*q + lambda_c*W`` with
+    ``W = H^5*(H+a)^3``, ``q = (1 - phi)*(1 + phi + phi^2)`` and the
+    cancellation-free ``1 - phi = beta*(H_pole - H)*(H + H_pole + a)``.
+    Returns ``(R, q, dR)``."""
+    ha = H + a
+    H2 = H * H
+    H4 = H2 * H2
+    H5 = H4 * H
+    ha2 = ha * ha
+    ha3 = ha2 * ha
+    W = H5 * ha3
+    one_m_P = beta * (H_pole - H) * (H + Hp_plus_a)
+    P = 1.0 - one_m_P
+    P2 = P * P
+    q = one_m_P * (1.0 + P + P2)
+    WH_m_K = W * H - K_c
+    R = WH_m_K * q + lambda_c * W
+    Wp = H4 * ha2 * (8.0 * H + 5.0 * a)
+    dR = (Wp * H + W) * q + lambda_c * Wp + (-WH_m_K) * (3.0 * P2 * beta * (2.0 * H + a))
+    return R, q, dR
+
+
 @numba.njit(cache=True)
-def _diag_solve_coulomb_H_newton(a, K_c, lambda_c, beta, clamp, tol=1e-12, max_iter=80):
+def _diag_solve_coulomb_H_newton(a, K_c, lambda_c, beta, clamp, tol=1e-12, max_iter=80,
+                                 H0=np.nan):
     """Solve H^5 * (H+a)^3 * (H + lambda_c/(1-phi^3)) = K_c for H in admissible domain.
     K_c = Q_g * dx^3 / cg, beta = rho_g*g/(tau_c*dx), phi = beta*H*(H+a),
-    pole at phi=1 (tau = tau_c). Domain: H > max(0, -a), phi < 1-clamp."""
+    pole at phi=1 (tau = tau_c). Domain: H > max(0, -a), phi < 1-clamp.
+
+    A bracketed Newton on the pole-free polynomial ``R(H) = 0`` of
+    :func:`_coulomb_joint_R`.
+    """
     if K_c <= 0.0:
         return 0.0
     H_min = -a if a < 0.0 else 0.0
     target = 1.0 - clamp
     # Pole-bound H: phi = target → beta*H*(H+a) = target → H^2 + a*H - target/beta = 0
-    disc = a * a + 4.0 * target / beta
-    if disc < 0.0:
+    disc_safe = a * a + 4.0 * target / beta
+    if disc_safe < 0.0:
         return 0.0
-    H_safe = 0.5 * (-a + math.sqrt(disc))
+    sq_safe = math.sqrt(disc_safe)
+    sq_pole = math.sqrt(a * a + 4.0 / beta)
+    if a > 0.0:
+        # Conjugate form: -a + sqrt(.) cancels for a large bed step, by as much
+        # as the clamp itself at a km-scale one.
+        H_safe = (2.0 * target / beta) / (a + sq_safe)
+        H_pole = (2.0 / beta) / (a + sq_pole)
+    else:
+        H_safe = 0.5 * (-a + sq_safe)
+        H_pole = 0.5 * (-a + sq_pole)
     if H_safe <= H_min:
         return 0.0
-
-    # Initial guess: pole-far asymptote H^5*(H+a)^3*(H+lambda_c) = K_c.
-    # In H << lambda_c, a≈0 limit: H^5*lambda_c = K_c → H ~ (K_c/lambda_c)^(1/5).
-    # In H << lambda_c, a >> H limit: H^5*a^3*lambda_c = K_c → H ~ (K_c/(a^3*lambda_c))^(1/5).
-    if lambda_c > 0.0:
-        H = (K_c / lambda_c) ** 0.2
-        if a > 0.0:
-            H_alt = (K_c / (a * a * a * lambda_c)) ** 0.2
-            if H_alt < H:
-                H = H_alt
-    else:
-        H = K_c ** (1.0 / 9.0)
-    # For an adverse bed step (a < 0) the pole-far asymptote can fall below the
-    # H_min = -a wall; start just above the wall instead (mirrors the eff-exp /
-    # power siblings). Otherwise the first Newton step from the clipped wall is
-    # astronomical (fp ~ (H+a)^2 -> 0) and the halving line search dies at the
-    # wall, returning a flat surface with zero erosion for the step (audit B7).
-    if a < 0.0:
-        H = -a + max(1e-6, H)
-    # Clip to safe interior of admissible interval.
     H_lo = H_min + 1e-12 * max(1.0, abs(H_min))
-    H_hi = 0.9 * H_safe + 0.1 * H_lo
-    if H < H_lo:
-        H = H_lo
-    if H > H_hi:
-        H = H_hi
+    if H_lo >= H_safe:
+        return H_safe
 
     f_tol = tol * K_c if K_c > 1.0 else tol
+    Hp_plus_a = H_pole + a
+    lo = H_lo
+    hi = H_safe
+
+    # Warm start (H0 NaN = cold):
+    # (1) If H0 itself already satisfies the residual (pass 2 unchanged cells),
+    #     return immediately in 1 polynomial evaluation.
+    # (2) If R(H0) >= 0 (already on the root's upper side), start directly at H0.
+    # (3) Otherwise try lifted Hw inside (H_lo, H_safe): if R(Hw) >= 0, start
+    #     there; if R(Hw) < 0 (below the root), fall back to the exact cold
+    #     start so guesses on the wrong side match cold bitwise.
+    # An accepted warm guess hands its residual to the loop's first pass.
+    use_warm = False
+    H = 0.0
+    R = 0.0
+    q = 0.0
+    dR = 0.0
+    if H_lo < H0 < H_safe:
+        R, q, dR = _coulomb_joint_R(H0, a, K_c, lambda_c, beta, H_pole, Hp_plus_a)
+        if abs(R) < f_tol * q:
+            return H0
+        if R > 0.0:
+            use_warm = True
+            H = H0
+            hi = H0
+        else:
+            Hw = _warm_lift(H0, H_min)
+            if Hw >= H_safe:
+                Hw = 0.5 * (H0 + H_safe)
+            if H_lo < Hw < H_safe:
+                R, q, dR = _coulomb_joint_R(Hw, a, K_c, lambda_c, beta, H_pole, Hp_plus_a)
+                if abs(R) < f_tol * q:
+                    return Hw
+                if R >= 0.0:
+                    use_warm = True
+                    H = Hw
+                    hi = Hw
+
+    if not use_warm:
+        # Pole-aware zero-pow cold initial guess: at H_pole, H_pole*(H_pole+a)=1/beta
+        # so W_pole = H_pole^2 / beta^3.
+        inv_b = 1.0 / beta
+        W_pole = (H_pole * H_pole) * (inv_b * inv_b * inv_b)
+        WH_pole = W_pole * H_pole
+        if K_c > WH_pole and lambda_c > 0.0:
+            q_est = lambda_c * W_pole / (K_c - WH_pole)
+            if q_est < 0.7:
+                one_m_P = q_est * (1.0 / 3.0 + q_est * (1.0 / 9.0))
+                H = H_pole - one_m_P / (beta * (2.0 * H_pole + a))
+            else:
+                H = 0.5 * (H_lo + H_safe)
+        else:
+            # Pole-far asymptote H^5*(H+a)^3*(H+lambda_c) = K_c.
+            # In H << lambda_c, a≈0 limit: H^5*lambda_c = K_c → H ~ (K_c/lambda_c)^(1/5).
+            # In H << lambda_c, a >> H limit: H^5*a^3*lambda_c = K_c → H ~ (K_c/(a^3*lambda_c))^(1/5).
+            if lambda_c > 0.0:
+                H = (K_c / lambda_c) ** 0.2
+                if a > 0.0:
+                    H_alt = (K_c / (a * a * a * lambda_c)) ** 0.2
+                    if H_alt < H:
+                        H = H_alt
+            else:
+                H = K_c ** (1.0 / 9.0)
+            # For an adverse bed step (a < 0) the pole-far asymptote can fall
+            # below the H_min = -a wall; start just above the wall instead
+            # (mirrors the eff-exp / power siblings; audit B7).
+            if a < 0.0:
+                H = -a + max(1e-6, H)
+        # Keep the guess strictly inside the bracket (H_lo, H_safe).
+        if H <= H_lo:
+            H = 0.5 * (H_lo + H_safe)
+        elif H >= H_safe:
+            H = H_lo + 0.999 * (H_safe - H_lo)
+        R, q, dR = _coulomb_joint_R(H, a, K_c, lambda_c, beta, H_pole, Hp_plus_a)
+
     for _ in range(max_iter):
-        ha = H + a
-        if ha <= 0.0:
-            H = 0.5 * (H + H_lo)
-            continue
-        H_sq = H * H
-        H4 = H_sq * H_sq
-        H5 = H4 * H
-        ha2 = ha * ha
-        ha3 = ha2 * ha
-        P = beta * H * ha
-        if P >= target:
-            H = 0.5 * (H + H_lo)
-            continue
-        P2 = P * P
-        P3 = P2 * P
-        Q = 1.0 - P3
-        T = H + lambda_c / Q
-        f = H5 * ha3 * T - K_c
-        if abs(f) < f_tol:
+        if abs(R) < f_tol * q:
+            if dR > 0.0:
+                H_pol = H - R / dR
+                if lo < H_pol < hi:
+                    return H_pol
             return H
-        # T'(H) = 1 + 3*lambda_c*P^2*(2H+a) / Q^2
-        Tp = 1.0 + 3.0 * lambda_c * P2 * beta * (2.0 * H + a) / (Q * Q)
-        fp = 5.0 * H4 * ha3 * T + H5 * 3.0 * ha2 * T + H5 * ha3 * Tp
-        if fp <= 0.0:
-            break
-        dH = f / fp
-        H_new = H - dH
-        # Line search: stay in (H_lo, H_safe) and phi < target.
-        alpha = 1.0
-        valid = False
-        for _ls in range(60):
-            if H_lo < H_new < H_safe:
-                P_new = beta * H_new * (H_new + a)
-                if P_new < target:
-                    valid = True
-                    break
-            alpha *= 0.5
-            if alpha < 1e-15:
-                break
-            H_new = H - alpha * dH
-        if not valid:
+        H, lo, hi, done = _bracketed_H_step(H, R, dR, lo, hi)
+        if done:
             return H
-        H = H_new
+        R, q, dR = _coulomb_joint_R(H, a, K_c, lambda_c, beta, H_pole, Hp_plus_a)
 
     if H < 0.0:
         H = 0.0
@@ -575,9 +723,9 @@ def _modeb_closure_effexp(from_slope, x, qi, L, hc_over_H, cg, lambda_p):
 
 
 @numba.njit(cache=True)
-def _modeb_closure_power(from_slope, x, qi, L, hc_over_H, cg, lambda_p):
+def _modeb_closure_power(from_slope, x, qi, L, hc_over_H, cg, lambda_p, H0=np.nan):
     """Power H-closure. from_slope: x = surface slope (L unused); else x = a
-    with cell length L."""
+    with cell length L. ``H0``: the joint form's warm start (NaN = cold)."""
     if from_slope:
         lambda_p2 = lambda_p * lambda_p
         D0 = (qi / (cg * lambda_p2 * x ** 3)) ** 0.25
@@ -586,14 +734,15 @@ def _modeb_closure_power(from_slope, x, qi, L, hc_over_H, cg, lambda_p):
     lpc = hc_over_H * lambda_p
     lambda_p2c = lpc * lpc
     K_p = qi * L * L * L / cg
-    return _diag_solve_power_H_newton(x, hc6 * K_p, lambda_p2c) / hc_over_H
+    return _diag_solve_power_H_newton(x, hc6 * K_p, lambda_p2c,
+                                      H0=hc_over_H * H0) / hc_over_H
 
 
 @numba.njit(cache=True)
 def _modeb_closure_coulomb(from_slope, x, qi, L, hc_over_H, cg, lambda_c, tau_c,
-                           rho_g_g, clamp):
+                           rho_g_g, clamp, H0=np.nan):
     """Coulomb H-closure. from_slope: x = surface slope (L unused); else
-    x = a with cell length L."""
+    x = a with cell length L. ``H0``: the joint form's warm start (NaN = cold)."""
     if from_slope:
         D0 = (qi / (cg * x ** 3)) ** 0.2
         a0 = (rho_g_g * x / tau_c) ** 3
@@ -603,12 +752,13 @@ def _modeb_closure_coulomb(from_slope, x, qi, L, hc_over_H, cg, lambda_c, tau_c,
     K_c = qi * L * L * L / cg
     beta = rho_g_g / (tau_c * L)
     return _diag_solve_coulomb_H_newton(
-        x, hc6 * K_c, lambda_cc, beta / hc_over_H, clamp) / hc_over_H
+        x, hc6 * K_c, lambda_cc, beta / hc_over_H, clamp,
+        H0=hc_over_H * H0) / hc_over_H
 
 
 @numba.njit(cache=True)
 def _modeb_closure(law_code, from_slope, x, qi, L, hc_over_H,
-                   cg, lambda_p, lambda_c, tau_c, rho_g_g, clamp):
+                   cg, lambda_p, lambda_c, tau_c, rho_g_g, clamp, H0=np.nan):
     """Dispatch the mode-B joint-walk H-closure on ``law_code``.
 
     Called at each skeleton's interior closure: from ``a`` in the mode-B walks
@@ -616,15 +766,16 @@ def _modeb_closure(law_code, from_slope, x, qi, L, hc_over_H,
     close this way (``step._H_from_QS_modeA``). A mode-B border copies its
     dominant donor's thickness (zero gradient) and calls no closure. The
     inactive law's constants are passed as 0.0 by the thin wrappers and reach
-    only the unused branch.
+    only the unused branch. ``H0`` (NaN = cold) warm-starts the power and
+    Coulomb joint Newtons of the mode-B walks from the previous H.
     """
     if law_code == LAW_EFFEXP:
         return _modeb_closure_effexp(from_slope, x, qi, L, hc_over_H, cg, lambda_p)
     elif law_code == LAW_POWER:
-        return _modeb_closure_power(from_slope, x, qi, L, hc_over_H, cg, lambda_p)
+        return _modeb_closure_power(from_slope, x, qi, L, hc_over_H, cg, lambda_p, H0=H0)
     else:
         return _modeb_closure_coulomb(from_slope, x, qi, L, hc_over_H,
-                                      cg, lambda_c, tau_c, rho_g_g, clamp)
+                                      cg, lambda_c, tau_c, rho_g_g, clamp, H0=H0)
 
 
 def ice_speeds(H, Qg, sliding_law, alpha_g, Ac, lambda_p, lambda_c, tau_c,

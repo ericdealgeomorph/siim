@@ -3,7 +3,159 @@
 Short release notes. Public behavior and configuration are documented in the
 guides and API reference under `docs/`.
 
-## 0.10.1 — November 2026 (current)
+## 0.11.0 — December 2026 (current)
+
+### Behavioural changes
+
+- **The Coulomb ice-thickness solvers are rewritten, so every Coulomb run with
+  ice changes at solver tolerance, in 1D and 2D; the rewrite leaves power and
+  eff-exp runs unchanged.** Both thickness solves, the one from a surface
+  slope (mode A and the Coulomb erosion Newton) and the joint one of the
+  mode-B walks, are now a bracketed Newton on the closure with its pole
+  multiplied out, in place of Newton with a halving line search. Under
+  `warm_start` the 2D Coulomb erosion Newton also starts its first inner
+  thickness solve from the walk's thickness instead of cold (single flow, and
+  D-inf and MFD with `slope_normalise`, their default). Each solve still stops
+  at 1e-12 relative, so one step moves the bed by round-off (1e-12 to 2e-10 m
+  in 15 test cases). After 20 steps 14 of those cases were still within 1e-8 m
+  of the old solvers. In the fifteenth, mode C under D-inf routing without
+  `slope_normalise`, a round-off change flipped a receiver and the bed
+  differed by up to 0.4 m in 1 % of the cells, with the ice volume the same to
+  1e-7. A long run can meet such a flip anywhere, so do not put Coulomb runs
+  from before and after in one figure, and compare them by their attractors,
+  not snapshot by snapshot.
+- **The sub-grid widening rate defaults to 15 in mode C (was 3) and to 1 in
+  mode D, so every carved 2D run that left `widening_rate` unset changes.**
+  Both come from the V valley of Liebl et al. (2023), Exp 2, posed as iSOSIA
+  ran it: calibrated on the floor lowering against iSOSIA, mode C's
+  erodibility is pinned but its fit is flat in the widening rate, which is set
+  by the trough's width; mode D's fit picks 1. Mode D now sets `widening_rate`
+  with its other defaults when you leave it out
+  (`constants.MODE_D_WIDENING_RATE`); an explicit value wins. `siim2d.load()`
+  rebuilds a saved run that left `widening_rate` unset at the new default, so
+  it reports 15 (C) or 1 (D) for outputs made at 3.
+- **Under multiple-flow routing, `extract_channel` and the basin histories
+  (`largest_basins`, `largest_basins_history`) walk a basin's trunk on the
+  primary-receiver tree by its own upstream count, so every MFD trunk, and the
+  `L`, `zo`, `xt` and Hack fit taken on it, can change.** The walk up the
+  largest-`area_out` donor could leave the dominant network for a side branch
+  that stops below the divide, because MFD spreads `area_out` over several
+  receivers while `receivers_out` keeps only the largest-weight one. Under
+  single-flow routing the two walks are the same node for node, so those runs
+  are unchanged. A frame whose receivers hold a cycle is now refused with a
+  ValueError instead of each walk stopping where it met the loop.
+  `extract_channel` also takes an `outlet` to walk up from, and its docstring
+  states which ice surface `z` is in each mode and how thickness damping lags
+  it.
+- **2D mode C no longer turns on the fabricated trunk surface by default, so
+  every mode-C run that left `trunk_surface` unset changes
+  (`trunk_surface=True` restores the old composition).** The trunk surface
+  builds the router graph on a fabricated V that converges a wide trunk's flow
+  onto its centreline. Tested against the shallow-ice reference, the 1D model
+  and the V-valley benchmark, it either changed nothing, made the match worse,
+  or gave a match that recalibrating `ce` without it reproduced. It is now off
+  in every mode and deprecated, and will be removed in a later release. Plain
+  mode B, mode A and mode D (which already ran it off) are unchanged.
+- **2D hillslope diffusion acts on the bed in modes B, C and D, so every 2D
+  run in those modes with ice and `D > 0` changes.** It used to diffuse the ice surface
+  `zb + hc·H` and subtract the change from the bed, so the curvature of the ice
+  surface (a `1.5·H` step at every margin) eroded rock under the ice edge and
+  deposited it beyond. It now diffuses the post-uplift bed, ice or not. Mode A,
+  whose state is the surface, is unchanged; ice-free runs are unchanged. The
+  xsimlab facade's `diffusion` slot is the new `GlacialHillslopeDiffusion` in
+  modes B and C; a hand-built model that wires `HillslopeDiffusion` there still
+  diffuses the ice surface.
+- **Solver warm starts are on by default (`warm_start=True`, 1D and 2D), so
+  every run with ice whose solvers they reach changes at solver tolerance
+  (`warm_start=False` restores the cold solvers bit for bit).** The power and
+  Coulomb mode-B thickness closures start from the incoming ice thickness (1D,
+  and the 2D single-flow and multi-receiver walks; the eff-exp closure has no
+  warm start, so eff-exp runs do not change), 1D mode A's Coulomb thickness
+  from the previous step's, and the Coulomb erosion Newton's inner thickness
+  solve from the previous residual's; 1D Coulomb's erosion Newton starts from
+  the previous step's erosion. The stopping rules are unchanged. Over 100
+  steps of the 250k-cell reference bed the bed moves by at most 3e-12 m in
+  modes B and C and 6e-6 m in mode D; over a 3 Myr 1D Coulomb run by at most
+  2e-7 m. A run in an autogenic-cycling regime can amplify that, as it would
+  any round-off change (a 1D mode-B power run moved its bed by up to 3 cm).
+  Measured on a 10-core Apple M4, interleaved warm against cold (median wall
+  per cell-step): 1D Coulomb mode A −46 % (1000 nodes) and −58 % (10 000),
+  mode B −32 % and −42 %; 1D power mode B −5 to −6 %, mode A unchanged; 2D
+  power on 250k cells, mode B −14 %, C −12 %, D −5 %. Mode A in 2D, the
+  power-law erosion Newtons and the 2D erosion Newtons keep their cold starts
+  (the 2D Coulomb one's first inner thickness solve aside: first entry above),
+  and so does the inner thickness solve of the 2D multi-receiver Coulomb
+  eroder without `slope_normalise`. The reference battery is recaptured for
+  the change. The xsimlab adapter takes the same switch
+  (`glacial_spl__warm_start`).
+- **`landscape` draws a narrow glacier at its width by default, as link
+  strips, so the default map changes wherever the ice is a one-cell-wide
+  string (`trunk_display='none'` restores the old map).** `trunk_display`
+  gains `'strips'`, the smooth preset's default: such a cell is drawn as a
+  strip along its receiver link, at the closure's width `W = alpha_g*H`,
+  ending in a toe on bare ground. Wider ice, sheets and thin films are drawn
+  as before, a mode-D sheet cell and a field with no receivers get no strips,
+  and the raw preset draws none. `strip_width_cells` sets the width, in cells,
+  below which a glacier is drawn this way, and `strip_profile` the shape of
+  the column across a strip. `'ribbons'` is unchanged and still opt-in.
+  Display only: no model result changes. The outputs guide has the account.
+
+### Features
+
+- **`overtopping_router` (siim2d, off by default, so every run is unchanged;
+  modes B, C and D, standalone driver only).** The router graph alone follows
+  the bed where a glacier's valley holds its ice and the ice where it overtops
+  its valley. Its knobs default to the setting the model paper's mode C was
+  ruled on, and it reproduces that prototype bit for bit; never with the
+  routing filter (set `routing_filter_factor=0` for it in mode D). The
+  configuring guide has the account.
+- **`fluvial_only` (siim1d and siim2d, off by default, so every run is
+  unchanged; mode B, and in 2D single-flow routing on the standalone
+  driver).** For a run in which no ice can form, it skips every ice pass of
+  the step and keeps the fluvial one, reproducing the stock run bit for bit in
+  every output and the restart state, in less wall time. In 2D a
+  configuration with a device that reads or makes ice is refused; in either
+  model so is a run whose bed rises above `zELA` (in 1D, also the head the
+  flux solve extrapolates past a one-sided divide), at the step where it
+  does. The configuring guide has the account.
+
+### Other
+
+- **Faster 2D steps in modes C and D (mode B runs the same kernels and was not
+  timed). These changes leave power and eff-exp results unchanged to the last
+  bit; Coulomb results change only as the first entry above describes.** Timed
+  on a 10-core Apple M4 against the code before these changes, in
+  order-flipped pairs of fresh processes; each figure is the ratio of the
+  median step times, on 201 x 201 cells unless said otherwise:
+
+  | case | TBB | workqueue | one thread |
+  |---|---|---|---|
+  | mode C, single flow, Coulomb | 2.2-2.8x | 2.3-2.8x | 2.0-2.4x |
+  | mode C, MFD and the overtopping router, Coulomb | 2.0x | 2.4x | 2.2x |
+  | mode D, Coulomb | 1.45-1.7x | 1.7-2.1x | 1.6-1.9x |
+  | mode C, single flow, eff-exp or power | 1.2-1.7x | 1.7-1.9x | 1.1x |
+  | mode D, eff-exp or power | 1.0x | 1.1x | 1.15x |
+  | mode C on 41 x 41 and 61 x 61 cells | 1.2-1.6x | 1.05-2.6x | 1.06-1.6x |
+
+  Where it comes from:
+  - The Coulomb thickness solvers of the first entry above take fewer
+    iterations, and the erosion step starts from the walk's thickness.
+  - Under single-flow routing `parallel_erode` now runs the ice-thickness walk
+    as well as the eroder in parallel, on independent subtrees of the drainage
+    network: one parallel region for each walk pass and one for the eroder,
+    where the level schedule took one for each drainage level (108 on the
+    201 x 201 benchmark bed, 660 measured on a 1001 x 101 escarpment grid).
+  - Under D-inf and MFD routing with `slope_normalise` (their default) the
+    parallel eroder runs a small drainage level serially
+    (`constants.PARALLEL_ERODE_LEVEL_MIN`, and
+    `PARALLEL_ERODE_LEVEL_MIN_COULOMB` for the Coulomb law): a fork/join costs
+    more than such a level gains.
+  - The priority flood and the D8 receiver scan read interior neighbours at
+    fixed offsets, the transect flux reads link vectors from a table, and the
+    overtopping router's valley depth runs in Numba instead of SciPy's
+    filters.
+
+## 0.10.1 — November 2026
 
 ### Behavioural changes
 

@@ -161,8 +161,8 @@ def _run_facade_mode_c(m, **model_kw):
 def test_facade_mode_C_is_native_mode_C():
     """glacial_model(mode='C') with no mode-C inputs == siim2d mode C at the
     adapter's one fresh pass (the in-house default driver), bit-for-bit at
-    every output frame: the facade resolves the mode-C standard (trunk surface,
-    widening_rate 3) exactly as siim2d does there."""
+    every output frame: the facade resolves the mode-C standard (trunk surface
+    off since 2026-11-20, widening_rate 15) exactly as siim2d does there."""
     from siim import constants
 
     params = {k: v for k, v in _P.items()
@@ -176,9 +176,10 @@ def test_facade_mode_C_is_native_mode_C():
     np.testing.assert_array_equal(zb, m.zb_out)
     np.testing.assert_array_equal(H, m.H_out)
     assert m.H_out.max() > 1.0, "config must glaciate for the gate to bite"
-    # The gate bites on the standard: the old facade composition (carve, no
-    # trunk surface) diverges on this config.
-    zb_old, _ = _run_facade_mode_c(m, trunk_surface=False)
+    # The gate bites on the standard: the other composition (carve plus the
+    # trunk surface, the standard until 2026-11-20) diverges on this config.
+    # gate: the standard flipped to trunk-off (Eric, 2026-11-20), so the other arm is trunk-on
+    zb_old, _ = _run_facade_mode_c(m, trunk_surface=True)
     assert not np.array_equal(zb_old, m.zb_out)
 
 

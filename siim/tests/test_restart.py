@@ -7,7 +7,9 @@ from a supplied ice thickness (``initial_ice_thickness``).
    plate), and the loop leaves the start state it was handed untouched;
 2. ``initial_ice_thickness`` is that restart wherever the run carries no
    state beyond the bed and the ice (no adaptive damping, no plate, not D);
-3. the trust boundary: shapes, finite and in-range values, the state's mode,
+3. the last frame and ``restart_state()`` are the end state (the snapshot
+   timing: an intermediate frame's H is one step ahead of its bed);
+4. the trust boundary: shapes, finite and in-range values, the state's mode,
    grid and boundaries, its groups whole, the drivers that take it.
 """
 import io
@@ -96,6 +98,33 @@ def test_restart_continues_the_run_exactly(case):
     for k in end_full:
         if k != 'time' or not own_clock:
             assert np.array_equal(end_full[k], end_rest[k]), k
+
+
+@pytest.mark.pin
+@pytest.mark.parametrize('case', ['B_single', 'D_plate'])
+def test_last_frame_and_restart_state_are_the_end_state(case):
+    """The snapshot timing ("Frame timing" in the outputs guide): the last
+    frame and ``restart_state()`` are the end state. N steps against N + 1:
+    the shared frames agree, N's last H repeats its frame before and is
+    N + 1's frame N - 1, and the state's bed is N + 1's frame N; a coarser
+    cadence keeps the one-step lead, and a single frame is frame 0."""
+    cfg = _CASES[case]
+    short, long_ = _run(cfg, _N), _run(cfg, _N + 1)
+    assert short.H_out[-1].sum() > 0.0, "the fixture carried no ice"
+    assert np.array_equal(short.H_out[:_N], long_.H_out[:_N])
+    assert np.array_equal(short.H_out[-1], short.H_out[-2])
+    assert np.array_equal(short.H_out[-1], long_.H_out[_N - 1])
+    state = short.restart_state()
+    assert np.array_equal(state['ice_thickness'], short.H_out[-1])
+    topo, topo_long = (m.ds_out['topography__elevation'].values for m in (short, long_))
+    assert np.array_equal(state['topography'], topo_long[_N])
+    assert np.array_equal(topo[-1], topo_long[_N])
+    coarse = _run(cfg, _N, nt_out=3)              # frames at steps 0, N/2, N
+    assert np.array_equal(coarse.H_out[1], long_.H_out[_N // 2])
+    assert np.array_equal(coarse.ds_out['topography__elevation'].values[1], topo_long[_N // 2])
+    assert np.array_equal(coarse.H_out[-1], long_.H_out[_N - 1])
+    single = _run(cfg, _N, nt_out=1)              # the one frame is frame 0, not the end
+    assert np.array_equal(single.H_out[0], long_.H_out[0])
 
 
 @pytest.mark.parametrize('case, damping', [

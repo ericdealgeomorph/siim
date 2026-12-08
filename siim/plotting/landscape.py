@@ -19,7 +19,7 @@ from typing import NamedTuple
 
 import numpy as np
 
-from ..constants import check_range
+from ..constants import HC_SHEET, check_range
 from .._output import output_path
 from .._core.outputs import closure_pair, warn_if_closure_pair_missing
 from .._core.solvers import ice_speeds
@@ -28,7 +28,8 @@ from ._render import (
     _add_colorbar, _ice_ramp, _node_extent,
     _footprint_ice_surface, _smooth_ice_mask, _field_ice_mask,
     _clean_ice_mask, _smoothed_glacier_paths,
-    _channel_closure, _trunk_ribbons, _label_looped,
+    _channel_closure, _trunk_ribbons, _thread_cells, _link_strips,
+    _label_looped,
     _priority_flood, _shade_rgb_soft, _shade_stretch,
 )
 from ._style import COLORS, time_label
@@ -191,17 +192,18 @@ def _resolve_style(style, field, H_threshold, ice_sigma_cells,
     (ice_extent 'footprint') with NOTHING hidden by thickness (H_threshold 0)
     and no area gate (area_threshold 0), its outline de-staircased
     (ice_sigma_cells = oversample / 2 subgrid px, half a model cell: 2 px at
-    the default oversample, which erases a glacier that occupies a single
-    cell) and margin drawn (show_margin True), and
-    shaded as a depth-graded translucent veil (ice_shading 'veil'), with no
-    trunk ribbons (trunk_display 'none').
+    the default oversample, which erases cell-layer ice that occupies a
+    single cell) and margin drawn (show_margin True),
+    shaded as a depth-graded translucent veil (ice_shading 'veil'), with
+    one-cell-wide glaciers drawn at their width as link strips (trunk_display
+    'strips').
 
     ``'raw'`` is the naked model output: bed AND ice (field 'bedrock+ice'),
     one pixel per model cell (oversample 1), NO terrain or ice smoothing
     (sigma_cells 0, ice_sigma_cells 0), NO hillshade, NO margin outline
     (show_margin False), NO contours (contour_interval 0), FLAT ice
     (ice_shading 'flat' — one colour, no depth grading to read as structure),
-    NO trunk ribbons (trunk_display 'none'),
+    NO link strips or trunk ribbons (trunk_display 'none'),
     ice shown as the glaciated channel CELLS themselves (ice_extent 'cells')
     with every icy cell kept by thickness (H_threshold 0, as in smooth) but
     small-catchment
@@ -254,13 +256,15 @@ def _resolve_style(style, field, H_threshold, ice_sigma_cells,
         # stays available as an explicit 'ribbons'; once mode D's channel/sheet
         # mapping is fixed (ED-138) it is meant to seed from the model's
         # channel cells (ED-137).
-        trunk_display = 'none'
+        # Link strips complete the footprint in smooth (Eric, 2026-11-30).
+        trunk_display = ('strips' if not raw and ice_extent == 'footprint'
+                         else 'none')
     if ice_shading not in ('flat', 'veil'):
         raise ValueError(
             f"ice_shading must be 'flat' or 'veil', got {ice_shading!r}")
-    if trunk_display not in ('none', 'ribbons'):
-        raise ValueError(
-            f"trunk_display must be 'none' or 'ribbons', got {trunk_display!r}")
+    if trunk_display not in ('none', 'strips', 'ribbons'):
+        raise ValueError("trunk_display must be 'none', 'strips' or "
+                         f"'ribbons', got {trunk_display!r}")
     return _ResolvedStyle(field, H_threshold, ice_sigma_cells, sigma_cells,
             oversample, hillshade, ice_extent, show_margin,
             area_threshold, contour_interval, ice_shading, trunk_display)
@@ -528,7 +532,8 @@ class LandscapeMixin:
                   smoothed_path_lw=0.4, fig_width=12, fig=None, ax=None,
                   ax_cs=None, ax_hyp=None, colorbar=True,
                   save=None, speed_cmap='magma_r', speed_min=20.0,
-                  speed_max=1000.0):
+                  speed_max=1000.0, strip_width_cells=3.0,
+                  strip_profile=2.0):
         """Cartographic view of the stored bed, ice or lake display layers.
 
         Returns ``(fig, ax)``. ``i`` selects the output snapshot (default last).
@@ -537,10 +542,10 @@ class LandscapeMixin:
         Presets and layers
         ------------------
         ``style='smooth'`` draws bedrock + ice with oversample=4,
-        sigma_cells=oversample, hillshade, 100 m contours, footprint ice,
-        depth-graded translucent shading and margins.
+        sigma_cells=oversample, hillshade, 100 m contours, footprint ice with
+        link strips, depth-graded translucent shading and margins.
         ``style='raw'`` uses oversample=1, unsmoothed channel cells, flat ice,
-        no contours/margins/hillshade and area_threshold=1e6 m².
+        no contours/margins/hillshade/strips and area_threshold=1e6 m².
         Both use H_threshold=0 and draw no trunk ribbons. An explicit argument always overrides the
         preset; None selects the preset's value.
 
@@ -560,8 +565,9 @@ class LandscapeMixin:
         ``speed_min`` is left transparent, faster saturates. Under the
         footprint extent each pixel takes the speed of the source whose ice
         surface it shows; outlet (self-receiving) cells, whose H is copied
-        from their donor rather than solved, show none. An explicit
-        ``trunk_display='ribbons'`` carries the speed along each ribbon.
+        from their donor rather than solved, show none. A link strip carries
+        the speed along its link, and an explicit
+        ``trunk_display='ribbons'`` along each ribbon.
         Caveats: every icy cell is a channel
         of width W=alpha_g*H, so thick interior ice that covers its cell as
         a sheet (W > dx) reads slow — the same flux through the cell width
@@ -574,18 +580,25 @@ class LandscapeMixin:
         Ice extent and filtering
         ------------------------
         ``ice_extent='footprint'`` fills the claimed width W=alpha_g*H;
-        'cells' shows the ice-bearing channel cells. ``trunk_display='ribbons'``
+        'cells' shows the ice-bearing channel cells. ``trunk_display`` picks
+        one extra layer (``docs/guides/outputs_and_io.md`` has the full
+        account). 'strips', the smooth default, draws a one-cell-wide glacier
+        narrower than ``strip_width_cells`` cells (default 3), which the
+        footprint cannot reach, at its width W along its receiver links, its
+        column shaped ``1 - u**strip_profile`` across (default 2, the
+        closure's parabola); it needs the footprint extent. 'ribbons'
         traces ice downstream of cells spanning ``trunk_width_cells`` native
-        cells; 'none' (the default) disables this extra layer. Ribbons carry
+        cells; 'none' (the raw default) draws neither. Both layers carry
         their source ice surface into hillshade and the cross-section. Under
-        'bedrock+speed' they cost a second path trace (about 7x a frame) and
-        ring thick slow trunks in margin outlines; under 'bedrock+lakes' they
-        clip proglacial lakes (a ribbon runs a cell past the terminus).
+        'bedrock+speed' ribbons cost a second path trace (about 7x a frame) and
+        ring thick slow trunks in margin outlines; under 'bedrock+lakes' both
+        layers clip proglacial lakes (a ribbon runs a cell past the terminus,
+        a strip's toe reaches its bare receiver).
 
         ``H_threshold`` is a gate on WIDTH-MEAN thickness H (m), and
         ``area_threshold`` gates upstream area (m²). Both govern the source
-        cells for footprints and ribbons; they do not clip the width grown
-        from a surviving source. Zero disables each gate. The raw area's
+        cells for footprints, strips and ribbons; they do not clip the width
+        grown from a surviving source. Zero disables each gate. The raw area's
         default can be disabled to inspect every ice-bearing cell.
 
         ``ice_sigma_cells`` smooths the ice mask in SUBGRID pixels (smooth
@@ -595,7 +608,7 @@ class LandscapeMixin:
         clipped thickness min(H, 2*H_threshold) before thresholding. The field
         option requires extent='cells' and H_threshold>0.
         ``min_ice_cells`` removes small connected components and fills small
-        enclosed holes in the final mask, including ribbons. Its unit is
+        enclosed holes in the final mask, strips and ribbons included. Its unit is
         native cells; it respects looped seams and defaults to 0 (off).
         Component removal is opt-in because it can hide small glaciers.
 
@@ -765,6 +778,13 @@ class LandscapeMixin:
                 f"field min(H, 2*H_threshold) is all zero at {H_threshold!r}, "
                 "so NO ice would be drawn (both styles resolve H_threshold "
                 "to 0 — pass an explicit H_threshold with it).")
+        if trunk_display == 'strips' and ice_extent != 'footprint':
+            # only an explicit 'strips' gets here: the presets resolve to it
+            # under the footprint extent alone
+            raise ValueError(
+                "trunk_display='strips' needs ice_extent='footprint' (the "
+                "strips complete the footprint fill), got "
+                f"ice_extent={ice_extent!r}")
         for name, value in (('extend_bed', extend_bed), ('extend_ice', extend_ice)):
             if value is not None and value not in _BED_EXTENDS:
                 raise ValueError(f"{name} must be one of {_BED_EXTENDS} or "
@@ -789,6 +809,9 @@ class LandscapeMixin:
         check_range('ice_opaque_depth', ice_opaque_depth, 0.0)
         ice_alpha_sharpness = float(ice_alpha_sharpness)
         check_range('ice_alpha_sharpness', ice_alpha_sharpness, 0.0)
+        check_range('strip_width_cells', strip_width_cells, 0.0)
+        strip_profile = float(strip_profile)
+        check_range('strip_profile', strip_profile, 0.0)
 
         z_in = m.z_out[i]
         H_in = m.H_out[i]
@@ -824,14 +847,14 @@ class LandscapeMixin:
         # reaches the resolution has an EMPTY class and paints the plain veil.
         ribbons = ice_geom and trunk_display == 'ribbons'
         trunk_cells = None
+        # Only ribbon and strip sources are hard-gated here. Field smoothing
+        # needs the threshold-adjacent veil thickness until its final level set.
+        H_gated = np.where((H_in > H_threshold)
+                           & (area_in >= area_threshold), H_in, 0.0)
+        cell = max(m.Lx / (nx - 1), m.Ly / (ny - 1))
         if ribbons:
-            # Only ribbon sources are hard-gated here. Field smoothing needs
-            # the threshold-adjacent veil thickness until its final level set.
-            H_ribbon = np.where((H_in > H_threshold)
-                                & (area_in >= area_threshold), H_in, 0.0)
-            cell = max(m.Lx / (nx - 1), m.Ly / (ny - 1))
             trunk_cells = _channel_closure(
-                H_ribbon, rec_in, m.alpha_g * np.asarray(H_ribbon)
+                H_gated, rec_in, m.alpha_g * np.asarray(H_gated)
                 >= trunk_width_cells * cell)
 
             def _ribbons(H_src, cells, payload=None):
@@ -844,6 +867,24 @@ class LandscapeMixin:
                     cells, nx, ny, m.Lx, m.Ly, m.alpha_g, oversample,
                     wrap_y=wrap_y, wrap_x=wrap_x, hc_over_H=hc_in)
         H_veil = np.where(trunk_cells, 0.0, H_in) if ribbons else H_in
+
+        # LINK STRIPS (trunk_display='strips'): the one-cell-wide strings of
+        # ice narrower than strip_width_cells cells, which the footprint
+        # cannot draw at their width. They are drawn below as strips along
+        # their receiver links, so the cell layer keeps only the film such a
+        # string runs through (its 2x2-opened thickness).
+        strips_on = False
+        if ice_geom and trunk_display == 'strips':
+            strip_cells, H_open = _thread_cells(
+                H_gated, rec_in, m.alpha_g, cell, strip_width_cells,
+                wrap_y=wrap_y, wrap_x=wrap_x,
+                # mode D: the model's channel cells, their datum at least
+                # halfway from the sheet's to the valley's
+                channel=None if hc_cell is None
+                else hc_in >= 0.5 * (HC_SHEET + m.hc_over_H))
+            strips_on = bool(strip_cells.any())
+            if strips_on:
+                H_veil = np.where(strip_cells, H_open, H_in)
 
         # Per-cell ice surface speed (m/yr) of frame i, recomputed from the
         # closure's own (H, Qg) pair (as siim.ice_speed).
@@ -926,13 +967,13 @@ class LandscapeMixin:
             # the cross-section reads the same composite the map does.
             trunk_mask = np.zeros_like(ice_mask)
             if trunk_cells.any():
-                trunk_depth, trunk_zs = _ribbons(H_ribbon, trunk_cells)
+                trunk_depth, trunk_zs = _ribbons(H_gated, trunk_cells)
                 trunk_mask = trunk_depth > 0.0
                 H_col = np.where(trunk_mask, trunk_depth, H_col)
                 if show_speed:
                     # each ribbon pixel: the speed of its own path node
                     speed_sub = np.where(trunk_mask, _ribbons(
-                        H_ribbon, trunk_cells, speed_nat)[1], speed_sub)
+                        H_gated, trunk_cells, speed_nat)[1], speed_sub)
                 ice_mask = ice_mask | trunk_mask
                 # ...and the ribbon SURFACE is terrain (it goes into the
                 # composite), read only where the ribbons have depth (elsewhere
@@ -940,9 +981,32 @@ class LandscapeMixin:
                 # (a ribbon over rising ground)
                 z_sub = np.where(trunk_mask, np.maximum(trunk_zs, zb_sub), z_sub)
 
+        if strips_on:
+            # Link strips over the cell layer: where both draw, the deeper
+            # column and the higher surface, so a strip inside wide ice
+            # changes nothing and one on bare ground stands alone. The strips
+            # carry their flat ice surface and, under 'bedrock+speed', their
+            # links' speed.
+            strip_depth, strip_zs, *strip_speed = _link_strips(
+                rec_in, H_gated, np.asarray(zb_in) + hc_in * H_gated,
+                strip_cells, nx, ny, m.Lx, m.Ly, m.alpha_g, oversample,
+                hc_over_H=hc_in, profile=strip_profile, value=speed_nat)
+            strip_mask = strip_depth > 0.0
+            cell_col = np.where(ice_mask, H_col, 0.0)
+            if speed_sub is not None:
+                # the link's speed, where the strip is the ice on show
+                speed_sub = np.where(strip_mask & (strip_depth >= cell_col),
+                                     strip_speed[0], speed_sub)
+            H_col = np.where(strip_mask, np.maximum(strip_depth, cell_col),
+                             H_col)
+            z_sub = np.where(
+                strip_mask, np.maximum(np.where(ice_mask, z_sub, zb_sub),
+                                       np.maximum(strip_zs, zb_sub)), z_sub)
+            ice_mask = ice_mask | strip_mask
+
         if ice_geom:
-            # Count each connected glacier once, after its veil and ribbons
-            # have joined. Keep depth data until cleanup also fills any holes.
+            # Count each connected glacier once, after its veil, strips and
+            # ribbons have joined. Keep depth data until cleanup also fills any holes.
             ice_mask = _clean_ice_mask(ice_mask, min_ice_cells, oversample,
                                       wrap_y=wrap_y, wrap_x=wrap_x)
             if ribbons:

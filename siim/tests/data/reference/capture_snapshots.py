@@ -140,8 +140,8 @@ def matrix():
         cfgs[f"B_{routing}_blstep"] = _base(
             mode='B', flow_routing=routing, bl=_bl_series())
     # MFD in valleys (sanctioned regeneration #6, 2026-09-23): mode C under the
-    # multiple-flow-direction router — the carve and the routing-only trunk V at
-    # the router-derived dip (constants.TRUNK_DIP_K_MFD).
+    # multiple-flow-direction router — the carve (the routing-only trunk V, on
+    # until 2026-11-20, is off with the mode-C standard).
     for flex in (False, True):
         ov = dict(mode='C', flow_routing='mfd')
         if flex:

@@ -81,7 +81,8 @@ def test_the_adapter_refuses_what_siim2d_refuses(mode, over, msg):
     m = siim2d(dict(_SHORT, flow_routing='single', mode=mode,
                     trunk_surface=mode == 'C'))
     with pytest.raises(ValueError, match=msg):
-        _direct_run(m, glacial_model(mode=mode, routing='single'), **over)
+        # gate: mode C no longer wires the trunk surface by default (2026-11-20); the dip cases need it
+        _direct_run(m, glacial_model(mode=mode, routing='single', trunk_surface=mode == 'C'), **over)
 
 
 def test_the_adapter_refuses_lake_depth():
@@ -136,8 +137,9 @@ def test_siim2d_passes_the_resolved_dip_and_matches_inhouse(routing, dip):
     """siim2d's xsimlab path hands the trunk-surface process the resolved dip
     (read back from the process input) and the two drivers agree byte-for-byte
     on this newly admitted mode-C configuration."""
+    # gate: mode C's trunk surface is off by default since 2026-11-20; this tests the dip, so turn it on
     a, _ = _assert_pair(dict(_VALLEY, mode='C', flow_routing=routing,
-                             trunk_surface=None))
+                             trunk_surface=True))
     assert a.trunk_surface and a.trunk_dip_k == dip
     assert float(a.ds_out['surf2erode__trunk_dip_k']) == dip
 
@@ -194,8 +196,9 @@ class _SurfaceSpy(xs.RuntimeHook):
 def test_router_input_is_the_V_and_the_accumulator_input_is_dynamic(
         routing, trunk):
     """On an ACTIVE footprint (alpha_g*H/2 > dx), with uplift: the router's
-    input (the ``router_surface`` member) differs from the accumulator's and
-    the diffusion's (``elevation``) on the footprint, ``elevation`` is exactly
+    input (the ``router_surface`` member) differs from the accumulator's
+    (``elevation``) on the footprint (the diffusion reads ``bed_elevation``,
+    the post-uplift bed), ``elevation`` is exactly
     the dynamic ``zb + hc*H`` on every cell at every step, and the router's
     graph is the one its own input produces (not the dynamic surface's). With
     the trunk surface off the group is empty and the router reads
@@ -211,7 +214,8 @@ def test_router_input_is_the_V_and_the_accumulator_input_is_dynamic(
             [('surf2erode', 'routing_elevation')] if trunk else [],
         ('flow', 'elevation'): dynamic,
         ('glacial_flow', 'surface'): dynamic,
-        ('diffusion', 'elevation'): dynamic}
+        # gate: the hillslope diffusion acts on the post-uplift bed since 0.11.0 (Eric, 2026-11-20)
+        ('diffusion', 'elevation'): ('surf2erode', 'bed_elevation')}
     # gate: routing_relax (H_eff != raw H) was removed 2026-11-04
     assert all(spy.uplifted)
     assert all(spy.dynamic_exact)

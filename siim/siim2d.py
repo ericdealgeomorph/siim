@@ -19,7 +19,7 @@ from .constants import (GRAVITY, KT, RHO_ICE, derive_coulomb,
 from .analytical import analytical_steady_state_solution
 from ._output import output_path
 from .plotting import siim_plotter
-from ._core.outputs import _donor_lists, _sanitized_receivers
+from ._core.outputs import _donor_lists, _sanitized_receivers, _trunk_donors, _trunk_nodes
 from ._core import driver as _driver
 from ._core import outputs as _outputs
 from ._core.flexure import flexure as _inhouse_flexure
@@ -29,6 +29,7 @@ from ._core.router import (DONOR_FIRST_ROUTERS as _DONOR_FIRST_ROUTERS,
                            check_inner_loop_config as _check_inner_loop_config,
                            check_routing_filter_config
                            as _check_routing_filter_config,
+                           check_overtopping_config as _check_overtopping_config,
                            resolve_trunk_dip_k as _resolve_trunk_dip_k)
 from ._core.regime import check_regime_grid as _check_regime_grid
 from ._core import threads as _threads
@@ -401,14 +402,23 @@ class siim:
             # cap=False configs). Only active when flotation_gate is on.
             "flotation_ramp": _constants.FLOTATION_RAMP,
             # Mode-B parallel-eroder toggle:
-            # run the erosion step level-scheduled across threads (topological
-            # levels of the flow graph). BIT-FOR-BIT identical to the serial
+            # run the erosion step across threads (topological levels of the
+            # flow graph under D-inf and MFD; independent subtrees under single
+            # flow, where the joint walk runs in parallel too). BIT-FOR-BIT identical to the serial
             # eroder at any thread count (pinned by test_parallel_erode);
             # default ON (under flow_routing='mfd': on under the TBB
             # threading layer only, constants.MFD_PARALLEL_ERODE_LAYERS).
-            # False = the serial eroder. Its per-level loops run at the performance-core thread
+            # False = the serial eroder. Its parallel loops run at the performance-core thread
             # count (_core.threads.level_threads).
             "parallel_erode": _constants.PARALLEL_ERODE,
+            # Solver warm starts (constants.WARM_START); False = the cold
+            # path, bit for bit.
+            "warm_start": _constants.WARM_START,
+            # The fluvial-only step (constants.FLUVIAL_ONLY): mode B on
+            # single-flow routing with every ice pass skipped, for a run in
+            # which no ice forms (a scalar zELA above the bed); bit for bit
+            # the stock step there. In-house driver only.
+            "fluvial_only": _constants.FLUVIAL_ONLY,
             # fluvial
             "n": _constants.N_FLUVIAL,
             "m": None,
@@ -578,8 +588,8 @@ class siim:
             # Knob: trunk_dip_k — None (default) is router-derived, see
             # _core.router.resolve_trunk_dip_k.
             # Default None = the mode-C STANDARD (resolved after mode
-            # normalization): ON for mode C (mode B + carve), OFF for plain
-            # mode B and mode A. An explicit True/False always wins.
+            # normalization): OFF in every mode since 0.11.0
+            # (constants.MODE_C_TRUNK_SURFACE). An explicit True/False wins.
             "trunk_surface": None,
             "trunk_dip_k": None,
             # EXPERIMENTAL (branch closure-transect-flux): which ice flux the
@@ -618,6 +628,12 @@ class siim:
             # setting; 0 = off, bit-for-bit today. See
             # constants.ROUTING_FILTER_FACTOR.
             "routing_filter_factor": _constants.ROUTING_FILTER_FACTOR,
+            # Overtopping-gated router surface and its knobs (m; None = default): _core.overtopping, guide configuring_a_run.
+            "overtopping_router": _constants.OVERTOPPING_ROUTER,
+            "overtopping_sigma": None,
+            "overtopping_sigma_sheet": None,
+            "overtopping_radius": None,
+            "overtopping_band": None,
             # Mode D's bed bar kB (constants.REGIME_BED_BAR): a cell reads
             # channel only where its bed lies below the bed around it by at
             # least (kB - 1) times the surrounding ice thickness. None = the
@@ -759,6 +775,8 @@ class siim:
                     ('channel_bed_bar', _constants.REGIME_BED_BAR)):
                 if user_params.get(key) is None:
                     setattr(params, key, value)
+            if 'widening_rate' not in user_params:      # None is a value here (instant), which mode D rejects
+                params.widening_rate = _constants.MODE_D_WIDENING_RATE
         # Under MFD routing (mode D's default) an unset parallel_erode is on
         # only where the layer's fork/join is cheap.
         if (user_params.get('parallel_erode') is None
@@ -912,6 +930,12 @@ class siim:
         _check_range('flotation_ramp (gamma)', self.flotation_ramp, 0.0, inclusive=True)
         # Mode-B parallel-eroder toggle (bit-for-bit; default constants.PARALLEL_ERODE).
         self.parallel_erode = bool(params.parallel_erode)
+        if not isinstance(params.warm_start, (bool, np.bool_)):
+            raise ValueError(f"warm_start must be True or False, got {params.warm_start!r}")
+        self.warm_start = bool(params.warm_start)
+        if not isinstance(params.fluvial_only, (bool, np.bool_)):
+            raise ValueError(f"fluvial_only must be True or False, got {params.fluvial_only!r}")
+        self.fluvial_only = bool(params.fluvial_only)   # its configuration: checked below
         self._analytical_bl_note = None
         if self._bl_sides is not None:
             if any(e[0] != 0.0 for e in self._bl_sides if e is not None):
@@ -1131,11 +1155,11 @@ class siim:
         # --- Mode-C standard defaults -------------------------------------------
         # Mode C (mode B + sub-grid carve — the flagship carved mode) resolves its
         # unset trunk_surface sentinel (None) to the mode-C standard
-        # (constants.mode_c_standard, shared with the fastscape facade); plain
-        # mode B (no carve) and mode A keep it OFF. An EXPLICIT
+        # (constants.mode_c_standard, shared with the fastscape facade): OFF
+        # since 0.11.0, as for plain mode B and mode A. An EXPLICIT
         # user value (not None) always wins. widening_rate has no sentinel — its
-        # constants default (3.0) is the mode-C standard and is a no-op wherever
-        # carve is off. Resolved here, after carve_width is finalized (line above).
+        # constants default (DEFAULT_WIDENING_RATE) is the mode-C standard and is a no-op
+        # wherever carve is off; mode D's (MODE_D_WIDENING_RATE) is set with its defaults above. Resolved here, after carve_width is finalized (line above).
         if params.trunk_surface is None:
             params.trunk_surface = _constants.mode_c_standard(
                 self.mode == 'B' and self.carve_width)
@@ -1194,10 +1218,20 @@ class siim:
                     f"1 km - 250 m; on grids coarser than "
                     f"{_constants.REGIME_DX_WARN / 1e3:g} km most outlets are sub-grid.",
                     stacklevel=2)
+        if not isinstance(params.overtopping_router, (bool, np.bool_)):   # its type first: the filter check reads it
+            raise ValueError(f"overtopping_router must be True or False, got {params.overtopping_router!r}")
         self.routing_filter_factor = _check_routing_filter_config(
             params.routing_filter_factor, mode=self.mode,
             trunk_surface=self.trunk_surface, dx=dx, dy=dy,
-            regime_switch=self.regime_switch)
+            regime_switch=self.regime_switch,
+            overtopping_router=bool(params.overtopping_router))   # np.True_ too, as the check below accepts
+        # The overtopping-gated router surface: its resolved knobs, or None (off).
+        self.overtopping_router = _check_overtopping_config(
+            params.overtopping_router, params.overtopping_sigma,
+            params.overtopping_sigma_sheet, params.overtopping_radius,
+            params.overtopping_band, mode=self.mode,
+            trunk_surface=self.trunk_surface, dx=dx, dy=dy,
+            ny=self.grid_ny, nx=self.grid_nx)
         # closure_flux (EXPERIMENTAL): 'cell' | 'transect' | 'transect_min'; the
         # None sentinel resolves per mode (transect_min for B/C, cell for A).
         if params.closure_flux is None:
@@ -1362,6 +1396,25 @@ class siim:
             self._start_state = {'ice_thickness': H0}
         elif params.state is not None:
             self._start_state = self._check_state(params.state)
+        if self.fluvial_only:
+            # mode B on single-flow routing with no device that reads or makes
+            # ice, and a scalar zELA (the driver checks the start state carries
+            # no ice and the bed stays below zELA)
+            missing = [need for need, ok in (
+                ("mode B", self.mode == 'B' and not self.regime_switch),
+                ("no carve", not self.carve_width),
+                ("flow_routing='single'", self.flow_routing == 'single'),
+                ("no trunk_surface", not self.trunk_surface),
+                ("no overtopping_router", self.overtopping_router is None),
+                ("no routing filter", not self.routing_filter_factor),
+                ("no flexure", not self.flexure),
+                ("no toe_slope_correction_2d or footprint_from_H",
+                 not self.toe_slope_correction_2d and not self.footprint_from_H),
+                ("no save_closure_pair", not self.save_closure_pair),
+                ("a scalar zELA", self._zELA_series is None and self._zELA_field is None),
+                ("no H_diffusivity", not self.H_diffusivity)) if not ok]
+            if missing:
+                raise ValueError(f"fluvial_only needs {', '.join(missing)}")
 
     def _start_array(self, name, value, dtype=np.float64):
         """``value`` as an (ny, nx) array of ``dtype``, or a ValueError naming it."""
@@ -1603,6 +1656,15 @@ class siim:
                 "initial_ice_thickness and state are in-house-driver only: the "
                 "xsimlab adapter starts from zero ice and carries no restart "
                 "state. Run with driver='inhouse' (the default).")
+        if self.overtopping_router is not None:
+            raise NotImplementedError(
+                "overtopping_router is in-house-driver only: the xsimlab "
+                "adapter does not implement it. Run with driver='inhouse' "
+                "(the default).")
+        if self.fluvial_only:
+            raise NotImplementedError(
+                "fluvial_only is in-house-driver only: the xsimlab adapter "
+                "does not implement it. Run with driver='inhouse' (the default).")
         if self.toe_slope_correction_2d:
             raise NotImplementedError(
                 "toe_slope_correction_2d is an EXPERIMENTAL in-house-driver "
@@ -1676,6 +1738,7 @@ class siim:
             'glacial_spl__flotation_gate': self.flotation_gate,
             'glacial_spl__flotation_ramp': self.flotation_ramp,
             'glacial_spl__parallel_erode': self.parallel_erode,
+            'glacial_spl__warm_start': self.warm_start,
             'diffusion__diffusivity': self.D,
             'glacial_spl__ice_thickness': np.zeros((self.grid_ny, self.grid_nx)),
         }
@@ -1858,10 +1921,12 @@ class siim:
             footprint_from_H=self.footprint_from_H,
             footprint_width_factor=self.footprint_width_factor,
             flotation_gate=self.flotation_gate, flotation_ramp=self.flotation_ramp,
-            parallel_erode=self.parallel_erode,
+            parallel_erode=self.parallel_erode, warm_start=self.warm_start,
+            fluvial_only=self.fluvial_only,
             inner_passes=self.inner_passes, inner_relax=self.inner_relax,
             inner_damping=self.inner_damping,
             routing_filter_factor=self.routing_filter_factor,
+            overtopping_router=self.overtopping_router,
             # mode D's valley <-> sheet devices: s from the channel/sheet reading
             regime_switch=self.regime_switch,
             hc_sheet=_constants.HC_SHEET,
@@ -2023,6 +2088,12 @@ class siim:
         variant's ``uplift_type='wave'``, whose wave starts from
         ``x_escarpment`` at the start of every run, so a restarted wave run
         sets the wave back unless ``x_escarpment`` is advanced by hand.
+
+        **Which frame it is.** Its topography and ``H`` are the run's last
+        frame when the run saves its final time (``nt_out`` of 2 or more), the
+        coherent end state; on every other frame, the rows besides the
+        topography are one model step ahead of the label (see "Frame timing"
+        in the outputs guide).
 
         **What starts afresh.** The clock is the restarted run's own: it runs
         from its ``to`` (default 0), which the state does not set; pass
@@ -2242,7 +2313,7 @@ class siim:
                           self.lambda_c, self.tau_c,
                           receivers=self.receivers_out[i])
 
-    def extract_channel(self, i=-1, basin_rank=0):
+    def extract_channel(self, i=-1, basin_rank=0, outlet=None):
         """Extract the main channel from a basin at output time step i,
         then follow those same nodes through all output time steps.
 
@@ -2253,6 +2324,11 @@ class siim:
         basin_rank : int
             Which basin to extract from, ranked by node count.
             0 = largest (default), 1 = second largest, etc.
+        outlet : int, optional
+            A flat node index (an integer) to walk up from instead of the
+            ranked basin's outlet (``basin_rank`` is then ignored). As for a
+            ranked basin, the call sets the analytical grid from the
+            channel's Hack fit.
 
         Returns a SimpleNamespace with:
             nodes    — flat node indices along the channel (headwater → outlet)
@@ -2261,38 +2337,49 @@ class siim:
             distance — cumulative distance from headwater (m)
             z, zb, H, Qg, Qf, area, erosion_rate — (nt_out, n_nodes) arrays
             k_h, d, xo, L — Hack's law fit from time step i
+
+        Notes
+        -----
+        The channel is the path the model routed at frame ``i``: from the
+        outlet up the trunk donors of the primary-receiver tree
+        (``receivers_out``), the donor with the largest upstream count. Under
+        single-flow routing that is the walk up the largest-``area_out``
+        donor; under ``'mfd'`` it is the dominant (largest-weight) network,
+        which a walk by ``area_out`` can leave for a side branch below the
+        divide.
+
+        ``z`` along it is the ice surface the mode defines: in mode A the
+        tracked surface itself; in modes B and C ``zb + hc_over_H*H``; in mode
+        D ``zb + hc_cell*H`` (the per-cell datum). Under thickness damping
+        (``inner_damping``; modes B-D damp by default) the saved ``H`` blends
+        each step's solve with the previous iterate, so this ``z`` can lag the
+        surface the router used and rise along a routed trunk; an undamped run
+        (``inner_damping='omega'``, ``inner_relax=1``, ``inner_passes=1``)
+        draws the routed surface.
         """
         rec    = _sanitized_receivers(self.receivers_out[i])
         area   = self.area_out[i].flatten()
         basins = self.basin_out[i].flatten()
 
-        # 1. Select basin by rank (0 = largest, 1 = second largest, ...)
-        unique, counts = np.unique(basins, return_counts=True)
-        rank_order = np.argsort(-counts)
-        if basin_rank >= len(rank_order):
-            raise ValueError(f"basin_rank={basin_rank} but only {len(rank_order)} basins exist")
-        target_id = unique[rank_order[basin_rank]]
-        basin_mask = basins == target_id
-        basin_nodes = np.where(basin_mask)[0]
+        if outlet is None:
+            # 1. Select basin by rank (0 = largest, 1 = second largest, ...)
+            unique, counts = np.unique(basins, return_counts=True)
+            rank_order = np.argsort(-counts)
+            if basin_rank >= len(rank_order):
+                raise ValueError(f"basin_rank={basin_rank} but only {len(rank_order)} basins exist")
+            target_id = unique[rank_order[basin_rank]]
+            basin_nodes = np.where(basins == target_id)[0]
 
-        # 2. Outlet = max area node in that basin
-        outlet = basin_nodes[np.argmax(area[basin_nodes])]
+            # 2. Outlet = max area node in that basin
+            outlet = basin_nodes[np.argmax(area[basin_nodes])]
+        elif not isinstance(outlet, numbers.Integral) or not 0 <= outlet < rec.size:
+            raise ValueError(f"outlet={outlet!r} is not a node index of the {self.grid_ny} x {self.grid_nx} grid")
 
-        # 3. Build donor lookup (one pass over rec), then walk upstream
-        donor_list = _donor_lists(rec)
-
-        path = [outlet]
-        node = outlet
-        while True:
-            donors = donor_list[node]
-            if len(donors) == 0:
-                break
-            best = max(donors, key=lambda d: area[d])
-            path.append(best)
-            node = best
-
-        # Reverse: headwater → outlet (matches 1D convention)
-        nodes = np.array(path[::-1])
+        # 3. Walk upstream on the primary-receiver tree: headwater → outlet
+        #    (matches 1D convention)
+        nodes = _trunk_nodes(_trunk_donors(rec), int(outlet))
+        if len(nodes) < 2:
+            raise ValueError(f"node {int(outlet)} has no donor: no channel to extract")
 
         # 4. Node coordinates on the grid
         ny, nx = self.grid_ny, self.grid_nx

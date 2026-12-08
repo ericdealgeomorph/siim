@@ -291,7 +291,8 @@ class GlacialSPLBase:
     bl = xs.variable(dims=[()], default=_constants.BL, description="Mode B base level: the water-line (Dirichlet) datum (m). Scalar or a length-nt series on the clock (like zELA); per-step it floors the ice-free-border erosion working view + lake-fill seed, sets the ice-free recovery threshold, and is the flotation reference. Default constants.BL = 0 (bit-for-bit with the historical hard-coded datum).")
     flotation_gate = xs.variable(default=_constants.FLOTATION_GATE, description="Mode B global waterline-flotation gate (default constants.FLOTATION_GATE = True): grounded <=> zs = zb + hc*H >= bl (rho_i = rho_w). Interior: a sub-waterline icy cell does reduced/no glacial erosion (and, via E_c <= 0, carves nothing). Border: the ramp is the physical bound inside the closed-form IMPLICIT border budget (the bed digs on the arrival slope to the flotation-draft equilibrium zb* = bl - hc*H + delta*U/E). False un-bounds the border (f == 1, measured runaway) — diagnostics only. See docs/guides/concepts.md.")
     flotation_ramp = xs.variable(default=_constants.FLOTATION_RAMP, description="Flotation-ramp width gamma (default constants.FLOTATION_RAMP = 0.1): the flotation gate is the effective-pressure ramp — glacial erosion is multiplied by f = clip((zs - bl)/(gamma*hc*H), 0, 1), with f = 0 exactly for zs <= bl. At the border the ramp is solved implicitly (closed form) inside the border budget, giving the draft equilibrium with standoff gamma*hc*H*U/E. 0 = the hard binary gate (interior bit-for-bit; at the border the flotation sliding mode). Safe ceiling 0.2 (wide ramps can dome cap=False configs). Only active when flotation_gate is on. See docs/guides/concepts.md.")
-    parallel_erode = xs.variable(default=_constants.PARALLEL_ERODE, description="Mode-B parallel-eroder toggle (default constants.PARALLEL_ERODE = True): run the erosion step level-scheduled across threads (topological levels of the flow graph; nodes within a level are independent). BIT-FOR-BIT identical to the serial eroder at any thread count (disjoint writes, identical per-node arithmetic; pinned by test_parallel_erode) — a pure scheduling change. False = the serial eroder.")
+    parallel_erode = xs.variable(default=_constants.PARALLEL_ERODE, description="Mode-B parallel-eroder toggle (default constants.PARALLEL_ERODE = True): run the erosion step across threads (topological levels of the flow graph under D-inf and MFD, nodes within a level being independent; independent subtrees under single flow, where the joint walk runs in parallel too). BIT-FOR-BIT identical to the serial eroder at any thread count (disjoint writes, identical per-node arithmetic; pinned by test_parallel_erode) — a pure scheduling change. False = the serial eroder.")
+    warm_start = xs.variable(default=_constants.WARM_START, description="Mode-B solver warm-start toggle (default constants.WARM_START = True): the thickness closures start from the incoming ice thickness and the Coulomb erosion's inner H solves from the previous residual's (the first from the walk's H; the D-inf/MFD Coulomb eroder without slope_normalise keeps a cold inner solve), so results move only within solver tolerance. False = the cold path, bit for bit.")
     carve_width = xs.variable(default=False, description=_CARVE_WIDTH_DOC)
     # EXPERIMENTAL closure flux (constants.CLOSURE_FLUX; branch
     # closure-transect-flux): 'cell' = the cell's own routed flux (the
@@ -519,7 +520,7 @@ class GlacialSPLModeB(GlacialSPLBase):
             self._border_bed_uplift(),
             self.bl, self.flotation_gate, self.flotation_ramp,
             self.parallel_erode, self._wrap_y, self._wrap_x,
-            self._resolve_slope_normalise())
+            self._resolve_slope_normalise(), warm_start=self.warm_start)
 
     @xs.runtime(args=("step_delta",))
     def run_step(self, dt):
@@ -631,8 +632,9 @@ class GlacialSurfaceToErode(SurfaceAfterTectonics):
         ``elevation = (post-uplift bed zb) + hc_over_H * H_lag``  = ``zs``
 
     i.e. the ice surface the flow router stacks on (unless a ``router_surface``
-    provider such as :class:`TrunkSurfaceToErode` replaces it), the mass balance
-    reads and the hillslope diffusion acts on. The uplift add is inherited (no
+    provider such as :class:`TrunkSurfaceToErode` replaces it) and the mass
+    balance reads. ``bed_elevation`` publishes the post-uplift bed alone, which
+    :class:`GlacialHillslopeDiffusion` diffuses (since 0.11.0). The uplift add is inherited (no
     explicit ``+uplift``); H is
     the step-start (lagged) ``ice_thickness`` global, consistent with the order
     ``surf2erode -> glacial_flow -> glacial_spl``. ``hc_over_H`` is read from the
@@ -647,11 +649,15 @@ class GlacialSurfaceToErode(SurfaceAfterTectonics):
 
     hc_over_H = xs.foreign(GlacialLaw, 'hc_over_H', intent='in')
     ice_thickness = xs.global_ref('ice_thickness', intent='in')
+    bed_elevation = xs.variable(
+        dims=('y', 'x'), intent='out',
+        description="post-uplift bed zb (the surface the hillslope diffusion acts on)")
 
     def run_step(self):
         # SurfaceAfterTectonics.run_step sets elevation = topo + forced_motion
         # (= post-uplift bed). Add the reconstructed ice column hc_over_H*H.
         super().run_step()
+        self.bed_elevation = self.elevation
         self.elevation = routing_surface(self.elevation, self.hc_over_H,
                                          self.ice_thickness)
 
@@ -667,8 +673,8 @@ _TRUNK_DIP_K_DOC = (
 
 @xs.process
 class TrunkSurfaceToErode(GlacialSurfaceToErode):
-    """Fabricated trunk-surface routing (mode B/C, ``trunk_surface``; on by
-    default for mode C, as part of the mode-C standard).
+    """Fabricated trunk-surface routing (mode B/C, ``trunk_surface``; off by
+    default since 0.11.0, deprecated and to be removed).
 
     A trunk glacier of mean thickness H occupies width ``W = alpha_g*H`` —
     routinely several cells — but the flow graph carries its ice down 2-3
@@ -935,8 +941,9 @@ class HillslopeDiffusion:
     fastscape's stock ``LinearDiffusion`` (fortran ``fs.diffusion``).
 
     Same input/output contract as ``LinearDiffusion`` — reads
-    ``SurfaceToErode.elevation`` (the dynamic surface; FIREWALL: see
-    ``siim._core.driver``) + the ``diffusivity`` input, writes the per-step
+    ``SurfaceToErode.elevation`` (mode A's state surface; modes B/C wire
+    :class:`GlacialHillslopeDiffusion`, which reads the post-uplift bed) + the
+    ``diffusivity`` input, writes the per-step
     ``erosion`` into the ``"erosion"`` group — so it drops into the ``'diffusion'``
     model slot when ``numerics_backend='inhouse'``. The unconditionally-stable ADI
     solve (:func:`siim._core.hillslope.diffuse`) is bit-for-bit with the fortran
@@ -969,6 +976,17 @@ class HillslopeDiffusion:
             self.elevation, self.diffusivity, _scalar_dt(dt), nx, ny, xl, yl, self.ibc,
             self._wrap_y, self._wrap_x)
         self.erosion = self.elevation.reshape(self.shape) - diffused
+
+
+@xs.process
+class GlacialHillslopeDiffusion(HillslopeDiffusion):
+    """:class:`HillslopeDiffusion` on the post-uplift BED (mode B/C): reads
+    :class:`GlacialSurfaceToErode`'s ``bed_elevation`` instead of the ice
+    surface ``zb + hc*H``, as the standalone driver does. Hillslopes act on rock;
+    diffusing the ice surface let its curvature (a 1.5*H step at every margin)
+    erode and deposit bed (before 0.11.0)."""
+
+    elevation = xs.foreign(GlacialSurfaceToErode, 'bed_elevation')
 
 
 @xs.process

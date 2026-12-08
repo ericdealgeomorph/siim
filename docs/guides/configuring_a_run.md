@@ -24,20 +24,24 @@ unless you explicitly pass `carve_width=True`; `carve_width=None` is the
 mode-dependent sentinel that implements this distinction. A glacier of mean
 thickness *H* fills a valley of width *α_g·H* and that footprint erodes the bed,
 giving troughs real width, a hypsometric feedback, and channel capture. The
-footprint widens at rate `widening_rate` (η, default `3.0`). Mode A cannot be
+footprint widens at rate `widening_rate` (η, default `15`; mode D `1`). Mode A cannot be
 combined with carving and rejects `carve_width=True`.
 
 ## The mode-C standard (carved runs)
 
 A carved bedrock run — `mode='bedrock+ice_thickness'` with carving on, i.e. the
-2D default, also spelled `mode='C'` — turns on a routing-side helper by
-default: `trunk_surface=True` fabricates a converging ice surface so a wide
+2D default, also spelled `mode='C'` — can turn on a routing-side helper:
+`trunk_surface=True` fabricates a converging ice surface so a wide
 trunk's flux is routed onto its centerline (cross-section discharge). It
 modifies the router graph's input rather than post-processing stored output,
 so it can change the simulated routing and the resulting evolution, even
-though the erosion/thickness kernels and stored state remain raw. It is
-opt-out (`trunk_surface=False`); plain `mode='B'` (no carve) and `mode='A'`
-keep it off. An explicit value always wins over the mode-dependent default.
+though the erosion/thickness kernels and stored state remain raw. It is off in
+every mode since 0.11.0 and deprecated: against the shallow-ice reference, the
+1D model and the V-valley benchmark it did nothing, made the match worse, or
+was matched by recalibrating `ce`. It will be removed in a later release.
+The model paper's mode C routes instead with the overtopping router
+(`overtopping_router=True`, {ref}`overtopping-router`), which is off by
+default; mode C's default `widening_rate` of 15 was calibrated with it on.
 Modes B, C and D also damp the ice state by default
 (`inner_damping='adaptive'`, next section).
 
@@ -45,13 +49,11 @@ Modes B, C and D also damp the ice state by default
 carved troughs with width and channel capture. Use plain `mode='B'` for bed
 memory without the width feedback — or on a grid too coarse to resolve the
 carve footprint `R = α_g·H/2` (see {doc}`../getting_started/first_2d_run`),
-where carving is a no-op anyway (`mode='B'` also turns off the mode-C routing
-helpers, which are grid-independent). Use `mode='A'` for the simplest, fastest
+where carving is a no-op anyway. Use `mode='A'` for the simplest, fastest
 steady-profile behaviour (troughs heal instantly, no bed memory).
 
 The fabricated trunk surface is a routing device only: the router graph is
-built on it, while the mass balance and the hillslope diffusion are evaluated on
-the dynamic ice surface.
+built on it, while the mass balance is evaluated on the dynamic ice surface.
 
 ## Damping the ice map within a step (sheet runs)
 
@@ -105,8 +107,7 @@ ice on the retreat, at twice the cost; `1/2` keeps more ice and some threads,
 with them. Above 0 the *router graph alone* is built from a thickness-weighted
 triangular (chapeau) mean of the routing surface `zb + hc·H`, over a window
 whose half-width is `max(f·H/dx − ½, 0)` cells — about f ice thicknesses, set by
-the local thickness — while the mass-balance surface and the hillslope diffusion
-keep the unfiltered surface; dry cells and cells thinner than `dx/(2f)` keep
+the local thickness — while the mass-balance surface keeps the unfiltered surface; dry cells and cells thinner than `dx/(2f)` keep
 their raw value. The window therefore opens wherever `H/dx > 1/(2f)` — a quarter
 of a cell at `f = 2`, which is most of a sheet's wet area even at 1 km spacing
 (87–88 % of wet cells on the study's L fixtures). What depends on resolution is
@@ -122,15 +123,54 @@ damping, this changes the model rather than the picture — filtering redistribu
 is uphill on the unfiltered mass-balance surface. Mode B/C and the standalone
 driver only, on square cells (windows wrap on looped axes and truncate at the
 other edges), and never together with
-`trunk_surface` outside mode D (below) — they are opposite-regime routing-surface devices, so a filtered
-mode-C run has to pass `trunk_surface=False` (mode C resolves it to `True`).
+`trunk_surface` outside mode D (below) — they are opposite-regime routing-surface devices.
+
+(overtopping-router)=
+### The overtopping-gated router surface — `overtopping_router`
+
+Modes B and C route on `zb + hc·H`, so a glacier one cell wide is shown to the
+router as a ridge one cell wide and `hc·H` high, while the closure makes it
+`α_g·H` wide. That is right for a glacier its valley can hold, whose walls keep
+the ice where the bed sends it, and wrong for ice that stands above its valley
+(a sheet, a sheet's outlet, a piedmont tongue): nothing holds a ridge of ice
+that size up sideways. `overtopping_router=True` builds the router graph, and
+nothing else, on
+
+```text
+zs_router = max(zb, (1 − φ)·A + φ·B)
+A = zb + G_σ * (hc·H)          the valley form: the bed decides the route
+B = G_σs * (zb + hc·H)         the sheet form: the low-passed true surface
+φ = smoothstep(r; lo, hi)      the overtopping weight
+r = G_σ*(hc·H·H) / G_σ*(H·Dv)  the thickness-weighted column near the cell over
+                               the thickness-weighted depth of its valley
+Dv = closing(zb) − zb          how far the cell lies below its rims within the
+                               closing radius on both sides
+```
+
+with `G` a Gaussian low-pass of length `overtopping_sigma` (σ) or
+`overtopping_sigma_sheet` (σs), both in metres. A column that fits inside its valley
+(`r ≤ lo`) is routed by the bed, one that overtops it (`r ≥ hi`) by the ice,
+and the router's surface never drops below the bed. An icy border cell on a
+`'fixed_value'` side that no interior neighbour's true surface stands above is shown at its
+true surface, so the router stops sending ice into a border cell that is ponding
+it. The defaults (σ = σs = the larger of 1.5 km and 4 cells, a 10 km closing
+radius, the band 1.5 to 3) are the setting the model paper's mode C was ruled
+on. A low-pass whose kernel (4σ) is wider than the grid is refused, and the
+closing radius is capped at `ny + nx` cells, beyond which the closing is the
+bed's maximum everywhere. Like the routing filter, this changes the model, not
+the picture: the graph decides where the ice flux goes, so `Q` and the
+diagnosed `H` change. It is never combined with the routing filter: both decide
+where ice leaves the bed for the surface, so in mode D (whose filter defaults
+to 2) set `routing_filter_factor=0` to use it. Modes B, C and D, the standalone
+driver and square cells only, never with `trunk_surface`; off by default, and
+off it makes no call.
 
 ## Valley glaciers and ice sheets in one domain — `mode='D'`
 
 Five mode-B/C devices assume a valley glacier, a trunk whose flanks are empty of
 ice within its width `α_g·H`: the `1.5` channel-floor datum, the Hack-width
 ablation footprint below the ELA, the sub-grid carve, the fabricated trunk
-surface and, by exclusion, the routing filter. A sheet has full flanks and
+surface (when it is turned on) and, by exclusion, the routing filter. A sheet has full flanks and
 breaks every one of them. `mode='D'` lets one run hold both: each cell carries a
 confinedness `s`, `1` for a valley channel and `0` for part of an ice sheet, and
 every device blends `a·s + b·(1 − s)` between its valley and sheet forms:
@@ -141,7 +181,7 @@ every device blends `a·s + b·(1 − s)` between its valley and sheet forms:
    `s = 0`;
 3. the carve's widening factor is scaled by the *source* cell's `s`, so a sheet
    source carves nothing;
-4. the trunk surface's V is scaled by its source's `s`;
+4. the trunk surface's V, when it is turned on, is scaled by its source's `s`;
 5. the routing filter uses the thickness `H·(1 − s)` for its window and its
    weights, so a valley cell opens no window and weighs nothing in a sheet
    neighbour's.
@@ -183,8 +223,9 @@ class as `channel_out` ({doc}`outputs_and_io`).
 
 Mode D also sets its own defaults wherever you leave them unset: the
 `'adaptive'` damping (and, if you choose `inner_damping='omega'`,
-`inner_relax = 1/3` over one pass), the trunk surface off, the routing filter
-`routing_filter_factor = 2` on sheet cells and MFD routing, the only routing it
+`inner_relax = 1/3` over one pass), `widening_rate = 1` (an explicit `None`,
+instant widening, is refused), the bed bar `channel_bed_bar = 1.5`, the
+routing filter `routing_filter_factor = 2` on sheet cells and MFD routing, the only routing it
 accepts (single-flow and D-infinity flux trees read as false channels).
 It is the one mode in which `routing_filter_factor > 0`
 and `trunk_surface=True` combine. It needs the standalone driver, square cells,
@@ -199,6 +240,47 @@ outlets narrower than a cell.
 `'power'` (default), `'eff-exp'`, or `'coulomb'`; all three work under every
 routing and every mode. What the laws' length scales `lambda_p` and `lambda_c` set,
 and how they trade off against `ce`, is in {doc}`choosing_glacial_parameters`.
+
+## Solver warm starts — `warm_start`
+
+On by default in both models. The implicit solvers of each step start from the
+previous solution instead of a cold guess: the power and Coulomb mode-B
+thickness closures from the incoming ice thickness (in 1D and in the 2D
+single-flow and multi-receiver walks; the eff-exp closure has no warm start,
+so eff-exp runs are the same with it on or off), 1D mode A's Coulomb thickness from the previous step's, the Coulomb
+erosion Newton's inner thickness solve from the previous residual's (in 2D
+its first one from the thickness the walk just solved), and, in
+1D only, the Coulomb erosion Newton from the previous step's erosion
+`z_o − E_prev·dt`. A guess the solver cannot use (outside its bracket, or on
+the wrong side of the root for the closures) falls back to the cold start. The
+stopping rules are unchanged, so a warm run differs from a cold one only at
+solver tolerance, which an autogenic-cycling run can amplify the way any
+round-off change does: compare such runs by their attractors, not snapshot by
+snapshot. `warm_start=False` is the cold path bit for bit. The power law's
+erosion Newton and the 2D erosion Newtons themselves always start cold: the power law's
+absolute tolerance would let a warm start move results by up to 1e-3 m, and in
+2D the warm erosion start measured no gain. The 2D multi-receiver (D-inf, MFD)
+Coulomb eroder without `slope_normalise` also keeps a cold inner thickness
+solve.
+
+## Rivers without ice — `fluvial_only`
+
+Off by default in both models. A run whose `zELA` lies above the bed grows no
+ice, yet the stock mode-B step still runs every ice pass: the mass balance, the
+ice-flux accumulation, the thickness walk and the flotation gate, all of which
+return zero. `fluvial_only=True` skips them and keeps the fluvial step alone:
+the water flux, the lake-filled view floored at the base level, the implicit
+stream-power walk, the border recovery toward the base level, uplift and (2D)
+hillslope diffusion. Every output and the restart state are bit for bit those
+of the stock run; only the wall time changes. It needs `mode='B'`, and in 2D
+single-flow routing, a scalar `zELA`, the in-house driver and none of the
+devices that read or make ice (carving, flexure, the trunk or overtopping
+router surface, the routing filter, `H_diffusivity`, the toe correction or
+footprint, `save_closure_pair`, initial ice); any other configuration raises
+`ValueError`. Every step checks that the mass balance is nowhere positive, on
+the bed in 2D and in 1D also on the head the flux solve extrapolates past a
+one-sided divide, and raises `ValueError` at the step where it would be. In
+1D under `sliding_law='eff-exp'` it also needs `mu > 0`.
 
 ## Flow routing (2D) — `flow_routing`
 
@@ -223,22 +305,23 @@ requires a transect `closure_flux` and square cells (`dx == dy`), and refuses
 mode A, which has only the one-cell closure.
 Under it an unset `parallel_erode` follows Numba's threading layer: the
 parallel eroder under TBB, the serial one on `workqueue`, where MFD's many
-small drainage levels make the parallel schedule slower
+small drainage levels made the parallel schedule slower when it was measured
+(before 0.11.0 ran small levels serially)
 ({doc}`../getting_started/install`). See `mfd_exponent` in the parameter
 reference.
 
-**MFD in valleys (mode C).** Under `'mfd'` the carve and the trunk surface run as
-they do under D8, with the dip of the fabricated trunk surface — the V — resolved
+**MFD in valleys (mode C).** Under `'mfd'` the carve and (if turned on) the trunk
+surface run as they do under D8, with the dip of the fabricated trunk surface — the V — resolved
 to `trunk_dip_k = 1.0` instead of `0.6`: a spreading router keeps sending part of
 an axis cell's flux off the axis until the cross-valley slope matches the
 down-valley slope. MFD in valleys needs the trunk resolved: the V and the carve
 engage only where α_g·H/2 > dx, i.e. a trunk wider than two cells at its
 thinnest. On the 500 m quickstart landscape the minimum-phase trunk is sub-cell
-and MFD carries +17 % volume / +25 % mean thickness against D8 there; at 250 m
+and MFD carries +17 % volume / +25 % mean thickness against D8 there (measured with the trunk surface on, before 0.11.0); at 250 m
 the two agree within D8's own cycle scatter at both phases and MFD's bed has
 about 7 % less relief. (The quickstart is the README's 100 × 50 km mode-C example,
-`nx = 201`.) Budget for the cost: MFD mode C runs 1.6–1.9× D8's wall time at
-250 m.
+`nx = 201`.) Budget for the cost: MFD mode C runs about twice D8's wall time at
+250 m (2.1× for that example at 0.11.0, on 10 cores under TBB).
 
 ## Climate and uplift forcing
 

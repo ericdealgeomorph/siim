@@ -416,7 +416,16 @@ def test_a7_border_column_is_the_only_departure_from_d8(law):
     Hs, zs, ss, Hd, zd, sd, interior = _cardinal_modeb_arms(law)
     ny, nx = 9, 20
     d = np.abs(zd - zs).reshape(ny, nx)
-    assert d[:, 1:].max() == 0.0, "the departure is not confined to column 0"
+    if law == 'coulomb':
+        # Round-off, not zero (Eric, 2026-12-07): measured 2.84e-14 m on one
+        # column (16 ulp of its 15 m bed), the size of the round-off by which
+        # the two arms' thicknesses already differ (max|Hd - Hs| ~ 3e-14 m).
+        # These arms run cold (warm_H off), so it comes from the Coulomb H
+        # solver, not from its warm start.
+        # gate: was == 0.0; the bracketed Coulomb solver leaves round-off here (Eric's ruling, 2026-12-07, ED-365)
+        assert d[:, 1:].max() <= 1e-12, "the departure is not confined to column 0"
+    else:
+        assert d[:, 1:].max() == 0.0, "the departure is not confined to column 0"
     assert d[:, 0].max() < 0.05, d[:, 0].max()
 
 
@@ -759,13 +768,15 @@ def _spy_valley_devices(monkeypatch):
 
 
 @pytest.mark.parametrize("kw,carves,fabricates", [
-    (dict(mode='C', trunk_surface=None), True, True),
+    # gate: the standard's V is off since 2026-11-20 (Eric); the carve + V path is kept by an explicit opt-in
+    (dict(mode='C', trunk_surface=True), True, True),
     (dict(mode='C', trunk_surface=False), True, False),
     (dict(mode='B', carve_width=False, trunk_surface=True), False, True),
-], ids=['mode_C_standard', 'carve_only', 'trunk_surface_only'])
+], ids=['carve_and_trunk_surface', 'carve_only', 'trunk_surface_only'])
 def test_mfd_valley_devices_run_and_engage(kw, carves, fabricates, monkeypatch):
-    """MFD in valleys: mode C (carve + trunk surface), the carve alone and the
-    trunk surface alone all construct and run, and each device really acts —
+    """MFD in valleys: the carve with the trunk surface (opt-in since
+    2026-11-20), the carve alone and the trunk surface alone all construct and
+    run, and each device really acts —
     the carve moves bed cells, the fabricated V differs from its input."""
     from siim.siim2d import siim as siim2d
     carved, fabricated = _spy_valley_devices(monkeypatch)
@@ -801,7 +812,8 @@ def test_trunk_dip_validation_rejects(bad):
         siim2d({**_RUN, 'trunk_dip_k': bad})
 
 
-_DIP_RUN = {**_VALLEY_RUN, 'mode': 'C', 'trunk_surface': None,
+# gate: mode C's trunk surface is off by default since 2026-11-20; the dip round-trip needs it on
+_DIP_RUN = {**_VALLEY_RUN, 'mode': 'C', 'trunk_surface': True,
             'T': 2e3, 'nt': 3, 'nt_out': 2}
 
 

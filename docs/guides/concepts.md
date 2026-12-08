@@ -102,6 +102,4 @@ places:
    `ice_extent='footprint'` (see {doc}`outputs_and_io`).
 
 On a grid too coarse to resolve `R = α_g·H/2` (a cell or less), carving is a
-no-op and the bed evolves as in plain mode B; the mode-C routing helper stays
-on (`trunk_surface`, wherever a source's `R` exceeds a cell), so the run is not
-identical to `mode='B'`.
+no-op and the bed evolves as in plain mode B.

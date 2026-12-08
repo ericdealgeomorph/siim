@@ -671,13 +671,60 @@ def _transect_flux_kernel(Q, H_lag, receivers, weights, nb_receivers, ny, nx,
     ``receivers`` / ``weights`` are (nn, k); ``nb_receivers`` (nn,). Flat
     arrays; Qt (nn,) is written in place (0 where Q <= 0). ``min_rule``: a
     neighbour j != i contributes min(Q[j], Q[i]) instead of Q[j].
+
+    Every link of an icy cell is first given a direction code (one serial
+    pass), so the summation reads a link's vector from a table and skips the
+    links and cells that point back across the line without the division and
+    the wrap tests; only links that add nothing are skipped, so the sum is the
+    plain loop's bit for bit.
     """
     nn = ny * nx
+    nslot = receivers.shape[1]
     w = dx if dx < dy else dy
     eps = 0.25 * w
     ldiag = math.sqrt(dx * dx + dy * dy)
     Lx = nx * dx
     Ly = ny * dy
+
+    # --- the links' direction codes: 0..7 for the 8 neighbour offsets, in the
+    # tables' order, -1 for a self link, -2 for any other. A link across a
+    # looped seam is such a one (its index offset is n - 1, not 1): there the
+    # vector is (rx - jx)*dx -/+ Lx, which is not +/-dx in floating point when
+    # the spacing rounds, so it keeps that arithmetic below. dir_mask[j] holds
+    # bit d for each code d of j's links and bit 8 for a -2; it is 0 where
+    # Q[j] <= 0. A plain loop over np.empty arrays on purpose: a prange, or an
+    # np.zeros in this parallel function, is one more fork/join a call, which
+    # costs more than the pass on a small grid.
+    dx_lut = np.array([-dx, 0.0, dx, -dx, dx, -dx, 0.0, dx], dtype=np.float64)
+    dy_lut = np.array([-dy, -dy, -dy, 0.0, 0.0, dy, dy, dy], dtype=np.float64)
+    dir_k = np.empty((nn, nslot), dtype=np.int8)
+    dir_mask = np.empty(nn, dtype=np.uint16)
+    for j in range(nn):
+        if Q[j] <= 0.0:
+            dir_mask[j] = 0
+            continue
+        jy = j // nx
+        jx = j - jy * nx
+        mask = 0
+        for k in range(nb_receivers[j]):
+            r = receivers[j, k]
+            if r == j:
+                dir_k[j, k] = -1
+                continue
+            ry = r // nx
+            ddx_i = r - ry * nx - jx
+            ddy_i = ry - jy
+            if -1 <= ddx_i <= 1 and -1 <= ddy_i <= 1:
+                code = (ddy_i + 1) * 3 + (ddx_i + 1)
+                if code > 4:
+                    code -= 1
+                dir_k[j, k] = code
+                mask |= 1 << code
+            else:
+                dir_k[j, k] = -2
+                mask |= 256
+        dir_mask[j] = mask
+
     for i in numba.prange(nn):
         Qi = Q[i]
         if Qi <= 0.0:
@@ -717,6 +764,20 @@ def _transect_flux_kernel(Q, H_lag, receivers, weights, nb_receivers, ny, nx,
         # the sum is bit-for-bit the full box's. ``m`` dominates the rounding
         # of s and t (relative 1e-9 of the box against ~1e-15).
         m = 1e-9 * (bx * dx + by * dy)
+        # A link reaches the line from j (s_j < 0) only if its step along f,
+        # s_r - s_j, is positive: the directions whose step is below -m are
+        # skipped (bit 8, the -2 links, always passes), and a j more than the
+        # largest step (plus m) upstream of the line holds no link that reaches
+        # it. ``m`` dominates the rounding of s here too.
+        fwd_mask = 256
+        max_step = 0.0
+        for d in range(8):
+            step_f = dx_lut[d] * fx + dy_lut[d] * fy
+            if step_f > -m:
+                fwd_mask |= 1 << d
+                if step_f > max_step:
+                    max_step = step_f
+        s_cut = -(max_step + m)
         acc = 0.0
         for oy in range(-by, by + 1):
             py = oy * dy
@@ -734,14 +795,22 @@ def _transect_flux_kernel(Q, H_lag, receivers, weights, nb_receivers, ny, nx,
                     jy = jy % ny
                 else:
                     continue
+            row_base = jy * nx
+            if not wrap_x:                  # the columns inside the grid
+                if ix + lo < 0:
+                    lo = -ix
+                if ix + hi >= nx:
+                    hi = nx - 1 - ix
+                if lo > hi:
+                    continue
             for ox in range(lo, hi + 1):
                 jx = ix + ox
-                if jx < 0 or jx >= nx:
-                    if wrap_x:
-                        jx = jx % nx
-                    else:
-                        continue
-                j = jy * nx + jx
+                if wrap_x and (jx < 0 or jx >= nx):
+                    jx = jx % nx
+                j = row_base + jx
+                dm = dir_mask[j]
+                if (dm & fwd_mask) == 0:    # no link of j steps forward (or Q[j] <= 0)
+                    continue
                 Qj = Q[j]
                 if Qj <= 0.0:
                     continue
@@ -749,26 +818,35 @@ def _transect_flux_kernel(Q, H_lag, receivers, weights, nb_receivers, ny, nx,
                 sj = px * fx + py * fy - eps
                 if sj >= 0.0:               # j downstream of the line: no forward crossing
                     continue
+                if sj < s_cut and (dm & 256) == 0:
+                    continue
                 if min_rule and j != i and Qj > Qi:
                     Qj = Qi
                 for k in range(nb_receivers[j]):
-                    r = receivers[j, k]
-                    if r == j:
+                    d = dir_k[j, k]
+                    if d == -1:             # self link
                         continue
-                    ry = r // nx
-                    rx = r - ry * nx
-                    rdx = (rx - jx) * dx
-                    rdy = (ry - jy) * dy
-                    if wrap_x:
-                        if rdx > 0.5 * Lx:
-                            rdx -= Lx
-                        elif rdx < -0.5 * Lx:
-                            rdx += Lx
-                    if wrap_y:
-                        if rdy > 0.5 * Ly:
-                            rdy -= Ly
-                        elif rdy < -0.5 * Ly:
-                            rdy += Ly
+                    if d >= 0:
+                        if ((fwd_mask >> d) & 1) == 0:
+                            continue
+                        rdx = dx_lut[d]
+                        rdy = dy_lut[d]
+                    else:
+                        r = receivers[j, k]
+                        ry = r // nx
+                        rx = r - ry * nx
+                        rdx = (rx - jx) * dx
+                        rdy = (ry - jy) * dy
+                        if wrap_x:
+                            if rdx > 0.5 * Lx:
+                                rdx -= Lx
+                            elif rdx < -0.5 * Lx:
+                                rdx += Lx
+                        if wrap_y:
+                            if rdy > 0.5 * Ly:
+                                rdy -= Ly
+                            elif rdy < -0.5 * Ly:
+                                rdy += Ly
                     sr = (px + rdx) * fx + (py + rdy) * fy - eps
                     if sr < 0.0:            # link does not reach the line
                         continue
@@ -1135,7 +1213,8 @@ def run_modeB_kernel(zb_flat, H_flat, ice_flux, water_flux, law_code, gp, dt,
                      stack, receivers, nb_receivers, weights, lengths,
                      shape, dx, dy, border_bed_uplift, bl, gate, ramp,
                      parallel, wrap_y, wrap_x, slope_normalise=False,
-                     hc_cell=None, toe=None):
+                     hc_cell=None, toe=None,
+                     warm_start=_constants.WARM_START):
     """No-carve mode-B kernel dispatch (SFR or D-inf). Mutates ``zb_flat`` and
     ``H_flat`` in place; returns the kernel's ``surface_out`` (= zb + hc*H).
     ``hc_cell`` (flat, ``ny*nx``) is the per-cell channel-floor datum of
@@ -1163,7 +1242,11 @@ def run_modeB_kernel(zb_flat, H_flat, ice_flux, water_flux, law_code, gp, dt,
     walk and eroders then read each edge's length divided by
     :func:`toe_slope_factor`, evaluated on the kernel's own pre-step surface
     ``zb + hc*H`` (the raw iterate; never a routing surface); the border budget
-    keeps the raw lengths. ``None`` is today's kernel."""
+    keeps the raw lengths. ``None`` is today's kernel.
+
+    ``warm_start`` (default ``constants.WARM_START``): the solver warm starts
+    (the closures from the incoming ``H_flat``, the Coulomb erosion's inner H
+    solves from the previous residual's); False = the cold path, bit for bit."""
     ny, nx = int(shape[0]), int(shape[1])
     dx_cell = float(dx)
     dy_cell = float(dy)
@@ -1192,28 +1275,38 @@ def run_modeB_kernel(zb_flat, H_flat, ice_flux, water_flux, law_code, gp, dt,
     gate = bool(gate)
     ramp = float(ramp)
     par = bool(parallel)
-    # The kernel's only parallel regions are the level eroder's (par), which
-    # run at the performance-core thread count.
+    # The kernel's only parallel regions are the eroder's and, under single
+    # flow, the joint walk's (par), which run at the performance-core thread
+    # count. Their schedule is read from constants here, on every call: a
+    # cached kernel that read it as a global would keep the value it was
+    # compiled with.
     with level_threads(par):
         if receivers.ndim == 2:   # D-inf
             nb_rec = np.asarray(nb_receivers, dtype=np.int64)
             recs = np.asarray(receivers, dtype=np.int64)
             wts = np.asarray(weights, dtype=np.float64)
             lens = np.asarray(lengths, dtype=np.float64)
+            erode_min = (_constants.PARALLEL_ERODE_LEVEL_MIN_COULOMB
+                         if law_code == LAW_COULOMB
+                         else _constants.PARALLEL_ERODE_LEVEL_MIN)
             _glac_fast_solve_modeB_dinf(
                 zb_flat, ice_flux.ravel(), water_flux.ravel(),
                 H_flat, surface_out, law_code, gp,
                 dt, stack, nb_rec, recs, wts, lens,
                 ny, nx, dx_cell, dy_cell, bbu_flat, wrap_y, wrap_x,
                 bl, gate, ramp, par, bool(slope_normalise), hc_cell=hc_cell,
-                toe_c=toe_c)
+                toe_c=toe_c, warm_H=bool(warm_start),
+                erode_min=int(erode_min))
         else:
+            target = max(ny * nx // _constants.PARALLEL_SUBTREE_DIVISOR,
+                         _constants.PARALLEL_SUBTREE_MIN)
             _glac_fast_solve_modeB_sfr(
                 zb_flat, ice_flux.ravel(), water_flux.ravel(),
                 H_flat, surface_out, law_code, gp,
                 dt, lengths, stack, receivers,
                 ny, nx, dx_cell, dy_cell, bbu_flat, bl, gate, ramp,
-                wrap_y, wrap_x, par, hc_cell=hc_cell, toe_c=toe_c)
+                wrap_y, wrap_x, par, hc_cell=hc_cell, toe_c=toe_c,
+                warm_H=bool(warm_start), subtree_target=int(target))
     return surface_out
 
 
@@ -1296,14 +1389,24 @@ def _filled_surface_and_mask(elevation, shape, border_status):
     return z_route, interior, wrap_y, wrap_x, ny, nx, nn
 
 
-def route_d8(elevation, shape, dx, dy, border_status):
+def _d8_basin_of(receivers, stack, ny, nx):
+    """The ``basin`` labels of a D8 graph, ``(ny, nx)``, by outlet index."""
+    nn = ny * nx
+    basin = np.empty(nn, dtype=np.int64)
+    _d8_basin(receivers, stack, nn, basin)
+    return basin.reshape((ny, nx))
+
+
+def route_d8(elevation, shape, dx, dy, border_status, lazy_basin=False):
     """In-house D8 single-flow router (fill-then-route) — the framework-free
     replacement for fastscape's fortran ``SingleFlowRouter``
     (``fs.flowroutingsingleflowdirection``). Returns the SFR router bundle
     ``(receivers, weights, lengths, nb_receivers, stack, basin)``: ``receivers``
     / ``lengths`` 1D ``(n,)``, ``weights`` / ``nb_receivers`` all-ones (SFR is
     single-receiver), ``stack`` outlet-first, ``basin`` ``(ny, nx)`` labeled by
-    outlet index. The receiver scan replicates fortran ``find_receiver`` on the
+    outlet index, or with ``lazy_basin`` a zero-argument callable returning it
+    (read only on the steps a frame saves, as for :func:`route_dinf`). The
+    receiver scan replicates fortran ``find_receiver`` on the
     eps-filled surface (Map 3 §3); the routing delta vs fortran is confined to
     depression/tie cells (behavioral gate)."""
     z_route, interior, wrap_y, wrap_x, ny, nx, nn = _filled_surface_and_mask(
@@ -1314,11 +1417,11 @@ def route_d8(elevation, shape, dx, dy, border_status):
                   receivers, lengths, wrap_y, wrap_x)
     stack = np.empty(nn, dtype=np.int64)
     _d8_stack(receivers, nn, stack)
-    basin = np.empty(nn, dtype=np.int64)
-    _d8_basin(receivers, stack, nn, basin)
+    basin = functools.partial(_d8_basin_of, receivers, stack, ny, nx)
     weights = np.ones(nn, dtype=np.float64)
     nb_receivers = np.ones(nn, dtype=np.int64)
-    return receivers, weights, lengths, nb_receivers, stack, basin.reshape((ny, nx))
+    return (receivers, weights, lengths, nb_receivers, stack,
+            basin if lazy_basin else basin())
 
 
 def route_dinf(elevation, shape, dx, dy, border_status, lazy_basin=False):
@@ -1388,9 +1491,7 @@ def _d8_basin_labels(z_route, interior, ny, nx, dx, dy, wrap_y, wrap_x):
                   d8_rec, d8_len, wrap_y, wrap_x)
     d8_stack = np.empty(nn, dtype=np.int64)
     _d8_stack(d8_rec, nn, d8_stack)
-    basin = np.empty(nn, dtype=np.int64)
-    _d8_basin(d8_rec, d8_stack, nn, basin)
-    return basin.reshape((ny, nx))
+    return _d8_basin_of(d8_rec, d8_stack, ny, nx)
 
 
 def route_mfd(elevation, shape, dx, dy, border_status,

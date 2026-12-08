@@ -913,8 +913,8 @@ def _spy_firewall(monkeypatch):
 def test_filter_reaches_the_router_alone(monkeypatch):
     """Acceptance (c), the FIREWALL pin. At f = 2 the FILTERED surface
     constructs the router input ALONE: the accumulator's mass-balance surface
-    and the ice-surface hillslope diffusion take the unfiltered
-    ``routing_surface(...)``, the transect and the closure the raw pass
+    takes the unfiltered ``routing_surface(...)`` (the hillslope diffusion the
+    post-uplift bed), the transect and the closure the raw pass
     iterate, and the carve, the flexure load and the staged outputs the
     committed state.
 
@@ -957,8 +957,9 @@ def test_filter_reaches_the_router_alone(monkeypatch):
         assert np.array_equal(transect_H[i].ravel(), kernel_H[i])
     for step in range(steps):
         last = n_pass * step + n_pass - 1
-        # the last pass's unfiltered surface, to the hillslope diffusion
-        assert np.array_equal(diffused[step], surfaces[last])
+        # the post-uplift bed, to the hillslope diffusion
+        # gate: the hillslope diffusion acts on the post-uplift bed since 0.11.0 (Eric, 2026-11-20), not on zb + hc*H
+        assert np.array_equal(diffused[step], rec['kernel_zb'][last].reshape(diffused[step].shape))
         # the state this step ENTERS with (H = 0 on the first), to pass 0
         entering = np.zeros_like(m.H_out[0]) if step == 0 else m.H_out[step - 1]
         assert np.array_equal(kernel_H[n_pass * step].reshape(entering.shape),
@@ -983,9 +984,9 @@ _TRUNK = dict(_VALLEY, nx=31, ny=31, Lx=7.5e3, Ly=7.5e3, flow_routing='single',
 @pytest.mark.pin
 def test_trunk_surface_reaches_the_router_alone(monkeypatch):
     """The FIREWALL pin for the fabricated trunk surface: the V constructs the
-    router input ALONE. The accumulator's mass-balance surface, the hillslope
-    diffusion and its erosion subtraction take the dynamic surface
-    ``routing_surface(post_uplift, hc, H)`` built from the kernel's own input;
+    router input ALONE. The accumulator's mass-balance surface takes the dynamic
+    surface ``routing_surface(post_uplift, hc, H)`` built from the kernel's own
+    input, the hillslope diffusion and its erosion subtraction the post-uplift bed;
     the transect and the kernel the raw iterate; the carve, the flexure load and
     the staged outputs the committed state. Whole arrays, every step; the
     fixture makes the V clause non-vacuous (asserted: a live footprint)."""
@@ -1004,9 +1005,10 @@ def test_trunk_surface_reaches_the_router_alone(monkeypatch):
         assert np.array_equal(rec['fab_in'][k], zs)
         assert np.array_equal(rec['routed'][k], rec['fab_out'][k])
         assert np.array_equal(rec['accumulated'][k], zs)
-        assert np.array_equal(rec['diffused'][k], zs)
-        assert np.array_equal(rec['diff_erosion'][k],
-                              zs.reshape(shape) - rec['diffused_out'][k])
+        # gate: the hillslope diffusion acts on the post-uplift bed since 0.11.0 (Eric, 2026-11-20), not on zb + hc*H
+        zb_pu = rec['kernel_zb'][k].reshape(shape)
+        assert np.array_equal(rec['diffused'][k], zb_pu)
+        assert np.array_equal(rec['diff_erosion'][k], zb_pu - rec['diffused_out'][k])
         entering = np.zeros(shape) if k == 0 else m.H_out[k - 1]
         assert np.array_equal(rec['kernel_H'][k].reshape(shape), entering)
         assert np.array_equal(rec['transect_H'][k].ravel(), rec['kernel_H'][k])
