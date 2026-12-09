@@ -125,7 +125,7 @@ def _diagnostic_discharge(cfg, zb, H, surface_forcing, zELA, runoff, shape):
     rt = cfg.route(zr)
     Q = accumulate_sheet_ice_flow(
         zs, surface_forcing, zELA, cfg.beta, runoff, cfg.cell_area, shape,
-        rt.stack, rt.receivers, rt.nb_receivers, rt.weights)
+        rt.stack, rt.receivers, rt.nb_receivers, rt.weights, beta_abl=getattr(cfg, 'beta_abl', None))
     icy = H > REGIME_ICY_H
     return np.where(icy & (Q > 0), Q / (cfg.alpha_g * np.where(icy, H, 1.0)), 0.0)
 
@@ -413,7 +413,7 @@ def run_loop(cfg):
                 rt.basin if topo_out and p == inner_passes - 1 else None,
                 s_conf=s_conf, raw_out=None if toe is None else toe[0],
                 width=cfg.alpha_g * x if footprint_from_H else None,
-                width_factor=footprint_f)
+                width_factor=footprint_f, beta_abl=getattr(cfg, 'beta_abl', None))
 
             # --- erosion kernel (solves F(x); FIREWALL: raw iterate, own zs) ---
             if is_mode_b:

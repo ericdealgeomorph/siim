@@ -3,7 +3,29 @@
 Short release notes. Public behavior and configuration are documented in the
 guides and API reference under `docs/`.
 
-## 0.11.0 — December 2026 (current)
+## 0.11.1 — December 2026 (current)
+
+### Features
+
+- **2D: a second mass-balance gradient below the ELA, `beta_abl`, and `P` and
+  `beta` as `(ny, nx)` fields** (in-house driver). Melt steepens below the
+  ELA, so `beta_abl` lets the ablation zone fall faster than the accumulation
+  zone rises; unset, the balance is the one-slope balance and every run is
+  unchanged.
+
+### Other
+
+- **The user documentation is rewritten: about half as long and organised by
+  task.** Getting started and the guides drop developer history, benchmark
+  justifications and repeated caveats. The options a user rarely changes
+  (mode D's algorithm, routing, damping, the routing filter, the overtopping
+  router, the 1D terminus, solver settings) move to a new page, "Advanced: ice
+  sheets, routing and solver options", so every option keeps its explanation.
+  The first 1D run and the worked example start from the reference case of the
+  model paper; the first 2D run states its starting landscape and boundaries.
+  New: a table of the most-used keys, a mode D example and a full xsimlab run.
+
+## 0.11.0 — December 2026
 
 ### Behavioural changes
 
@@ -1334,7 +1356,7 @@ No behavioural change.
   are quiet by default; use `verbose=True` for printed Hack's-law, basin-history
   or steady-state summaries. Basin histories use `ref` consistently with
   profiles; `i_ref` remains a deprecated keyword alias. See the
-  [plotting guide](docs/guides/outputs_and_io.md#basin-and-steady-state-summaries).
+  [plotting guide](docs/guides/outputs_and_io.md#plotting).
 
 ### Other
 

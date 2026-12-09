@@ -1,9 +1,8 @@
 # Your first 2D run
 
-The 2D model (`siim.siim2d`) is a raster landscape model — since 0.9.1 it runs
-standalone on a plain pip install (in-house time loop, flow routing, flexure,
-and diffusion; see {doc}`install`). These snippets are **not executed** at
-docs-build time, to keep the build fast; they run anywhere siim is installed.
+The 2D model (`siim.siim2d`) takes the same kind of parameter dict. This run
+covers a 20 km square at 250 m spacing for 500 kyr in 250 steps, a few seconds
+once Numba has compiled:
 
 ```python
 from siim.siim2d import siim as siim2d
@@ -11,24 +10,41 @@ from siim.siim2d import siim as siim2d
 m = siim2d({'zELA': 1000, 'nx': 81, 'ny': 81, 'Lx': 2e4, 'Ly': 2e4,
             'T': 5e5, 'nt': 251, 'seed': 0})
 m.run()
-m.plot.map(field='bedrock')      # raster field; or m.plot.landscape() for relief
+fig, ax = m.plot.landscape()
+fig.savefig('landscape.png', dpi=150)
 ```
 
-The 2D model takes the same kind of parameter dict as the 1D model. This is the
-default carved configuration — `'bedrock+ice_thickness'` mode with sub-grid
-glacier-width carving, single-flow routing and the mode-B/C ice damping — also spelled `mode='C'`. Those
-choices are covered in {doc}`../guides/configuring_a_run`; every accepted key is
-listed in {doc}`../guides/parameter_reference`; plotting and saving runs are in
-{doc}`../guides/outputs_and_io`.
+![Map of the final frame: an ice cap over the central ridge, with outlet glaciers in valleys draining to the left and right edges.](../figures/first_2d_run_landscape.png)
 
-**One caveat on this grid.** The example's `nx = ny = 81` over `Lx = Ly = 2e4`
-gives `dx = 250 m`, and the carve footprint radius `R = α_g·H/2 ≈ 2.5·H` is only
-about a cell wide for typical thicknesses — so carving is effectively a sub-grid
-no-op here and the bed evolves as in plain mode B. To resolve the carving (trough
-width, channel capture), use a grid with `dx` well below `α_g·H/2` (a few tens of
-metres); see {doc}`../guides/configuring_a_run`.
+**Where it starts.** The model builds a ridge running along y down the middle of
+the domain, 1000 m at the crest and falling linearly to 0 m at the left and
+right edges, plus up to 100 m of random relief (`seed` makes it reproducible).
+The left and right edges are outlets at base level (0 m); the top and bottom
+edges are looped (periodic), so the domain is a slice of a long range. Rock
+uplifts at 1 mm/yr.
 
-Plot calls return Matplotlib objects. A plot is written only when its save/path
-option is used; `m.save()` writes a versioned run pickle. Those files live
-beneath `model_outputs/` in the working directory unless you pass an absolute
-path.
+**What you see.** By 500 kyr the crest has risen above the 1000 m ELA and
+carries an ice cap, shaded by ice depth, with outlet glaciers in valleys cut
+toward both outlets. The run uses the 2D default, mode C: bed memory plus
+carving of each glacier's sub-grid width ({doc}`../guides/concepts`). Mode C
+is mode B with the carve switched on, so the model reports it as
+`m.mode == 'B'` with `m.carve_width == True`. On this 250 m grid the carve
+reaches only the cells next to a glacier, and only where the ice is more than
+100 m thick (a half-width $\alpha_g H/2$ over one cell); troughs of real width
+need finer cells (see "Resolution" in {doc}`../guides/configuring_a_run`).
+
+`m.plot.profile()` draws the long profile of the largest basin's main channel,
+with the analytical reference, and `m.plot.map(field='bedrock')` the raw bed.
+The outputs are arrays of shape `(n_frames, ny, nx)`, such as `m.zb_out` (bed)
+and `m.H_out` (ice thickness), also collected in the xarray Dataset `m.ds_out`
+({doc}`../guides/outputs_and_io`).
+
+## Run length and cost
+
+The time step is `(T - to)/(nt - 1)`, and `nt_out` frames are saved (default
+101). In 2D `nt_out` may not exceed `nt`, so set it when you shorten a run:
+`{'T': 1e5, 'nt': 51, 'nt_out': 51}`. Run time grows with `nx * ny * nt`; the
+full default run (201 × 201 nodes over 50 km, 2501 steps, 3 Myr) takes about a
+minute on a recent laptop.
+
+Next: {doc}`../guides/configuring_a_run` to set up your own run.

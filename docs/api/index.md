@@ -1,49 +1,26 @@
 # API reference
 
-```{eval-rst}
-.. autosummary::
+The public entry points:
 
-   siim
-   siim.analytical
-   siim.analytical.core
-   siim.analytical.profiles
-   siim.analytical.regime
-   siim.analytical.steady_state
-   siim.constants
-   siim.forcing
-   siim._core.params
-   siim._core.skeleton
-   siim._core.solvers
-   siim._core.eroders
-   siim._core.carve
-   siim._core.diffusion
-   siim._core.hillslope
-   siim._core.flexure
-   siim._core.routing
-   siim._core.step
-   siim._core.driver
-   siim._core.outputs
-   siim.siim1d
-   siim.siim2d
-   siim.fastscape
-   siim.fastscape.processes
-   siim.fastscape.forcing
-   siim.plotting
-   siim.plotting.maps
-   siim.plotting.profiles
-   siim.plotting.landscape
-   siim.plotting.basins
-   siim.plotting.diagnostics
-   siim.escarpment
-```
+- {doc}`model1d`: `siim.siim1d.siim`, the 1D profile model, and its plotter.
+- {doc}`model2d`: `siim.siim2d.siim` and `siim.siim2d.load`, the 2D landscape
+  model; the plotting methods; `siim.escarpment`, the rifted-margin variant.
+- {doc}`analytical`: `siim.analytical`, the steady-state profiles and the
+  regime map.
+- {doc}`support`: `siim.forcing`, the forcing builders, and `siim.constants`,
+  which holds every default.
+- {doc}`fastscape`: `siim.fastscape`, the optional xsimlab adapter.
+
+{doc}`core` documents the numerical kernels in `siim._core`. They are internal:
+you do not need them to run the models.
 
 ```{toctree}
 :maxdepth: 1
 
-analytical
 model1d
 model2d
+analytical
+support
 fastscape
 core
-support
 ```

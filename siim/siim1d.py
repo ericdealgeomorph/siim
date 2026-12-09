@@ -171,8 +171,8 @@ class siim:
             # reduced/no glacial erosion. Border: the ramp is the physical
             # bound inside the closed-form IMPLICIT border budget (the bed
             # digs on the arrival slope to the flotation-draft equilibrium).
-            # False un-bounds the border — diagnostics only. See the boundary
-            # condition notes in docs/guides/concepts.md.
+            # False un-bounds the border — diagnostics only. See "Base level
+            # and the coast" in docs/guides/configuring_a_run.md.
             "flotation_gate": _constants.FLOTATION_GATE,
             # Flotation-ramp width gamma (default constants.FLOTATION_RAMP =
             # 0.1): the gate is the effective-pressure ramp — glacial erosion

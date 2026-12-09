@@ -66,7 +66,7 @@ BL = 0.0          # base level: the water-line (Dirichlet) datum [m]. The
 # zb* = bl - hc*H + delta*U/E) — turning
 # the gate off un-bounds the border (f == 1: measured runaway). Off is for
 # diagnostics only.
-# See ``docs/guides/concepts.md`` for the boundary-condition contract.
+# See "Base level and the coast" in ``docs/guides/configuring_a_run.md``.
 FLOTATION_GATE = True
 # Flotation-gate ramp width gamma (the effective-pressure softening of the
 # gate). Instead of a hard on/off switch at the
@@ -148,8 +148,9 @@ FOOTPRINT_FROM_H = False
 FOOTPRINT_WIDTH_FACTOR = 1.0
 # Parallel mode-B erosion: the eroder dependency is a DAG depth, so
 # topological levels run in order with prange inside each (D-inf and MFD;
-# single flow runs independent subtrees, schedule below) — BIT-FOR-BIT identical to the serial walk at any thread
-# count (pinned by test_parallel_erode). Default ON (Eric, 2026-07-07; it is
+# single flow runs independent subtrees, schedule below) — BIT-FOR-BIT
+# identical to the serial walk at any thread count (pinned by
+# test_parallel_erode). Default ON (Eric, 2026-07-07; it is
 # purely a scheduling change — SFR coulomb steps measured -43%). False = the
 # serial eroder, for single-core environments or debugging thread issues.
 PARALLEL_ERODE = True
@@ -556,7 +557,7 @@ MODE_BCD_INNER_DAMPING = 'adaptive'
 # the other applies. Windows wrap on looped axes and truncate at non-looped edges.
 ROUTING_FILTER_FACTOR = 0.0
 
-# Overtopping-gated router surface, opt-in; the ruled mode-C setting of 2026-11-27 (siim._core.overtopping; guide: configuring_a_run).
+# Overtopping-gated router surface, opt-in; the ruled mode-C setting of 2026-11-27 (siim._core.overtopping; guide: advanced).
 OVERTOPPING_ROUTER = False
 OVERTOPPING_SIGMA_LENGTH = 1500.0
 OVERTOPPING_SIGMA_MIN_CELLS = 4.0

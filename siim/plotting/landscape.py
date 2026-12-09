@@ -581,8 +581,7 @@ class LandscapeMixin:
         ------------------------
         ``ice_extent='footprint'`` fills the claimed width W=alpha_g*H;
         'cells' shows the ice-bearing channel cells. ``trunk_display`` picks
-        one extra layer (``docs/guides/outputs_and_io.md`` has the full
-        account). 'strips', the smooth default, draws a one-cell-wide glacier
+        one extra layer. 'strips', the smooth default, draws a one-cell-wide glacier
         narrower than ``strip_width_cells`` cells (default 3), which the
         footprint cannot reach, at its width W along its receiver links, its
         column shaped ``1 - u**strip_profile`` across (default 2, the
