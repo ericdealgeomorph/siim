@@ -490,11 +490,14 @@ def _fabricate_trunk_surface(zs_dyn, zb, H_lag, border, alpha_g, dx, dy,
 # ---------------------------------------------------------------------------
 # 6. Glacial flow accumulation (GlacialFlowAccumulator.run_step)
 # ---------------------------------------------------------------------------
-def _ice_source(z_clim, zELA, beta, area, field):
+def _ice_source(z_clim, zELA, beta, area, field, beta_abl=None):
     """The ice accumulation source ``beta*(z_clim - zELA)*area``, capped at the
     cell's precipitation flux ``field``: one formula for
-    :func:`accumulate_glacial_flow` and :func:`accumulate_sheet_ice_flow`."""
-    field_ice = beta * (z_clim - zELA) * area
+    :func:`accumulate_glacial_flow` and :func:`accumulate_sheet_ice_flow`.
+    ``beta_abl`` (None: ``beta``) is the gradient below the ELA, where melt
+    steepens; each of ``beta``, ``beta_abl`` a scalar or an (ny, nx) field."""
+    slope = beta if beta_abl is None else np.where(z_clim < zELA, beta_abl, beta)
+    field_ice = slope * (z_clim - zELA) * area
     return np.where(field_ice > field, field, field_ice)
 
 
@@ -502,7 +505,7 @@ def accumulate_glacial_flow(surface, surface_upward, zELA, beta, runoff,
                             cell_area, width_hack_k, width_hack_p, shape,
                             stack, receivers, nb_receivers, weights, lengths,
                             basin, s_conf=None, raw_out=None, width=None,
-                            width_factor=1.0):
+                            width_factor=1.0, beta_abl=None):
     """Accumulate water flux, ice flux, drainage area + the routing-topology
     outputs (basin_ids, receivers_2d, stack_2d; all three None when ``basin``
     is None, which the in-house driver passes on a step no frame saves). Body of
@@ -562,7 +565,7 @@ def accumulate_glacial_flow(surface, surface_upward, zELA, beta, runoff,
     accum_area = np.where(z_clim < zELA, below, cell_area)
 
     # 3. Source field for ice accumulation, capped at the cell's precip flux.
-    field_ice = _ice_source(z_clim, zELA, beta, accum_area, field)
+    field_ice = _ice_source(z_clim, zELA, beta, accum_area, field, beta_abl)
 
     field     = field.flatten()
     field_ice = field_ice.flatten()
@@ -605,7 +608,7 @@ def accumulate_glacial_flow(surface, surface_upward, zELA, beta, runoff,
 
 def accumulate_sheet_ice_flow(surface, surface_upward, zELA, beta, runoff,
                               cell_area, shape, stack, receivers, nb_receivers,
-                              weights):
+                              weights, beta_abl=None):
     """The ice flux of :func:`accumulate_glacial_flow` at ``s_conf = 0`` (every
     cell a sheet cell), alone and to the last bit. There the below-ELA
     footprint ``wide*0 + cell_area*(1 - 0)`` is the cell exactly, so the
@@ -615,7 +618,7 @@ def accumulate_sheet_ice_flow(surface, surface_upward, zELA, beta, runoff,
     zELA = np.broadcast_to(zELA, shape)
     field = np.broadcast_to(runoff * cell_area, shape)
     z_clim = surface - np.broadcast_to(surface_upward, shape)
-    field_ice = _ice_source(z_clim, zELA, beta, cell_area, field).flatten()
+    field_ice = _ice_source(z_clim, zELA, beta, cell_area, field, beta_abl).flatten()
     if receivers.ndim == 2:
         _flow_accumulate_dinf(field_ice, stack,
                               np.asarray(nb_receivers, dtype=np.int64),

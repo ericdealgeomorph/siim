@@ -12,7 +12,7 @@ the retired fortran ``FortranRouter`` counterpart followed the same protocol.
 
 ``numpy``-only; imports only from :mod:`siim._core.step` and
 :mod:`siim.constants`, so the standalone driver stays framework-free. See
-``docs/guides/concepts.md`` for the public routing overview.
+``docs/guides/advanced.md`` for the public routing overview.
 """
 import numbers
 from types import SimpleNamespace

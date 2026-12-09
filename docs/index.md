@@ -1,43 +1,33 @@
 # siim — Sliding Ice Incision Model
 
-Coupled glacial–fluvial landscape evolution. siim couples a sliding-ice
-incision law to fluvial stream-power erosion on a common grid, so one model
-grows mountains, carves glacial troughs, and relaxes them fluvially as the
-climate forcing moves the equilibrium-line altitude (ELA) up and down.
+siim is a landscape evolution model in which glaciers and rivers erode the same
+bedrock. Rivers incise by stream power. Glaciers erode at a rate set by their
+sliding speed; their ice discharge is the mass balance accumulated down the
+flow network, like runoff, and their thickness follows from that discharge and
+the surface slope through a sliding law. As the equilibrium-line altitude (ELA)
+moves, one model grows a range, carves glacial troughs and overdeepenings, and
+lets rivers rework them.
 
-Three front ends share one set of physics and constants (`siim.constants`):
+Three front ends share one set of physics and defaults (`siim.constants`):
 
-- **1D profile model** (`siim.siim1d`) — a single glacial–fluvial long
-  profile; fast and standalone.
-- **2D landscape model** (`siim.siim2d`) — a raster model (single-flow,
-  multiple-flow or D-infinity routing, sub-grid glacier-width carving), with a rifted-margin
-  escarpment variant in `siim.escarpment`. Its default *mode-C standard*
-  combines bed memory and width carving. Since 0.9.1
-  it runs standalone on a plain pip install (in-house time loop, routing,
-  flexure, and diffusion).
-- **Analytical steady state** (`siim.analytical`) — one closure engine behind
-  three front ends (`GeneralProfile`, `MarginalCoulombProfile`,
-  `SteadyStateProfile`), plus a nondimensional regime map
-  (`siim.analytical.regime`) for the bistability boundary. Both numerical
-  models embed it as their reference. numpy/scipy only.
+- **1D profile model** (`siim.siim1d`): one glacial–fluvial long profile; a run
+  takes seconds.
+- **2D landscape model** (`siim.siim2d`): a raster landscape with flow routing,
+  sub-grid glacier width, hillslope diffusion and optional flexure.
+  `siim.escarpment` adds a rifted-margin variant.
+- **Analytical steady state** (`siim.analytical`): closed-form steady-state
+  profiles, and a regime map of the steady state across the ELA and the ratio
+  of glacial to fluvial erosion; both numerical models draw it as a reference.
 
-siim's glacial physics is also available as an **optional** fastscape adapter
-(`siim.fastscape`), for composing the physics into your own fastscape/xsimlab
-model — see {doc}`guides/fastscape_processes`. It needs the fastscape stack
-(`pip install siim-lem[fastscape]`, conda for the Fortran backend); the standalone
-2D model above does not.
+![A 2D run after 500 kyr: an ice cap over a ridge, with outlet glaciers in valleys draining to both sides.](figures/first_2d_run_landscape.png)
 
-The governing equations are documented in a model description paper in
-preparation. The code uses the channel-floor convention `zs = zb + 1.5*H`
-(see {doc}`guides/concepts`).
+Start with {doc}`getting_started/install`, then
+{doc}`getting_started/first_1d_run`. fastscape users can also plug siim's
+glacial processes into their own xsimlab models
+({doc}`guides/fastscape_processes`).
 
-To get started, install siim ({doc}`getting_started/install`), then run the 1D
-walkthrough ({doc}`getting_started/first_1d_run`). {doc}`guides/concepts`
-describes the state conventions (modes, the channel-floor datum, sub-grid
-width); the parameters that set the regime are explained in
-{doc}`guides/configuring_a_run`, with every numerical-model key in
-{doc}`guides/parameter_reference`, and the glacial ones interpreted in
-{doc}`guides/choosing_glacial_parameters`.
+A paper describing the model is in preparation. Until then, cite the software
+through the repository's `CITATION.cff`.
 
 ```{toctree}
 :maxdepth: 2
@@ -54,9 +44,10 @@ getting_started/first_2d_run
 
 guides/concepts
 guides/configuring_a_run
-guides/parameter_reference
 guides/choosing_glacial_parameters
 guides/outputs_and_io
+guides/parameter_reference
+guides/advanced
 guides/fastscape_processes
 ```
 

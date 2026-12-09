@@ -27,7 +27,7 @@ from .routing import (_priority_flood_eps, _levels_dinf, _subtrees_sfr,
 @numba.njit(cache=True)
 def _flot_factor(zs, H, bl, hc_over_H, ramp):
     """Waterline-flotation factor f in [0, 1] multiplying glacial erosion
-    (the effective-pressure ramp described in ``docs/guides/concepts.md``)::
+    (the effective-pressure ramp described in ``docs/guides/configuring_a_run.md``)::
 
         f = clip((zs - bl) / (ramp*hc_over_H*H), 0, 1)
 

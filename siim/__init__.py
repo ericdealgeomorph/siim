@@ -29,8 +29,9 @@ import sys as _sys
 # can load it (conda-forge's tbb, or the optional `siim-lem[tbb]` extra), else
 # numba's own workqueue pool; OpenMP is never reached (workqueue always loads).
 # Under D-inf and MFD routing the parallel eroder opens one parallel region
-# per drainage level, far cheaper to start on TBB (docs/getting_started/install.md), and every result
-# is bit-for-bit on either layer. TBB with the flexure FFT ran clean under a
+# per drainage level, far cheaper to start on TBB
+# (docs/getting_started/install.md), and every result is bit-for-bit on either
+# layer. TBB with the flexure FFT ran clean under a
 # Jupyter kernel on 2026-11-12; the 2026-07-07 crash that pinned workqueue was
 # numba 0.65. An explicit NUMBA_THREADING_LAYER, or the user's own priority
 # (setdefault), always wins.
@@ -46,7 +47,7 @@ _os.environ.setdefault("NUMBA_THREADING_LAYER_PRIORITY", "tbb workqueue omp")
 if "numba" in _sys.modules:
     _sys.modules["numba"].config.reload_config()
 
-__version__ = "0.11.0"
+__version__ = "0.11.1"
 
 
 _LAZY = ("analytical_steady_state_solution", "GeneralProfile",

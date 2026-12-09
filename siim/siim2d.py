@@ -345,6 +345,8 @@ class siim:
         out["U"] = self.U
         out["zELA"] = self.zELA
         out["P"] = self.P
+        if "beta" in out:
+            out["beta"] = self.beta             # a field's spatial mean: the reference takes one slope
         out["hc_over_H"] = self.hc_over_H       # the reference's bed on the run's datum (ED-183)
         out["L"] = self.Lx
         out["nx"] = _constants.ANALYTICAL_NX_2D
@@ -371,6 +373,7 @@ class siim:
             # climate
             "P": _constants.P,
             "beta": _constants.BETA,
+            "beta_abl": None,   # the gradient below the ELA [yr^-1]; None: beta (one slope)
             "zELA": None,   # None: constants.ZELA, unless zT is given
             "zT": None,
             "U": _constants.U,
@@ -628,7 +631,7 @@ class siim:
             # setting; 0 = off, bit-for-bit today. See
             # constants.ROUTING_FILTER_FACTOR.
             "routing_filter_factor": _constants.ROUTING_FILTER_FACTOR,
-            # Overtopping-gated router surface and its knobs (m; None = default): _core.overtopping, guide configuring_a_run.
+            # Overtopping-gated router surface and its knobs (m; None = default): _core.overtopping, guide advanced.
             "overtopping_router": _constants.OVERTOPPING_ROUTER,
             "overtopping_sigma": None,
             "overtopping_sigma_sheet": None,
@@ -884,8 +887,11 @@ class siim:
         # precipitation P: scalar (default constants.P) or a length-nt time
         # series, paralleling zELA below. A series is wired onto the 'tstep'
         # clock in run() (glacial_flow__runoff); the scalar self.P is the
-        # analytical/zT-reference value (time-MEAN for a series).
+        # analytical/zT-reference value (time-MEAN for a series). An (ny, nx)
+        # field goes to the mass balance and the runoff as is (_P_field); the
+        # scalar self.P is then its spatial mean.
         self._P_series = None
+        self._P_field = None
         if np.isscalar(params.P) or params.P is None:
             self.P = _constants.P if params.P is None else params.P
         else:
@@ -893,9 +899,14 @@ class siim:
             if P_arr.ndim == 1 and len(P_arr) == self.nt:
                 self._P_series = P_arr
                 self.P = P_arr.mean()  # scalar for the analytical/zT reference
+            elif P_arr.shape == (self.grid_ny, self.grid_nx):
+                _check_range('P', P_arr, 0.0, inclusive=True)
+                self._P_field = P_arr
+                self.P = float(P_arr.mean())
             else:
                 raise ValueError(
-                    f"P array must have length nt={self.nt}, got {len(P_arr)}"
+                    f"P must be a scalar, an (nt,) = ({self.nt},) series or an (ny, nx) = "
+                    f"{(self.grid_ny, self.grid_nx)} field; got shape {P_arr.shape}"
                 )
         # base level bl: scalar (default constants.BL), a length-nt series
         # wired onto the 'tstep' clock in run() (glacial_spl__bl), paralleling P
@@ -952,12 +963,30 @@ class siim:
                 "stays at the datum (bl=0), so the analytical overlay is "
                 "offset by ~bl.")
 
+        # beta (above the ELA) and beta_abl (below it; None: beta), each a scalar or an
+        # (ny, nx) field: a beta field's spatial mean is self.beta, the reference; beta_abl has no reference role.
+        self._beta_field = None
         self.beta = params.beta
         _check_range('beta', self.beta, 0.0)   # every zELA/zT conversion divides by it (audit #41)
+        if np.ndim(self.beta) != 0:
+            self._beta_field = self._start_array('beta', self.beta)
+            self.beta = float(self._beta_field.mean())
+        self.beta_abl = params.beta_abl
+        if self.beta_abl is not None:
+            _check_range('beta_abl', self.beta_abl, 0.0)
+            if np.ndim(self.beta_abl) != 0:
+                self.beta_abl = self._start_array('beta_abl', self.beta_abl)
+        zT_given = params.zELA is None and params.zT is not None
+        fields = self._P_field is not None or self._beta_field is not None
         if params.zELA is None and params.zT is None:
             self.zELA = _constants.ZELA
-        elif params.zELA is None and params.zT is not None:
-            self.zELA = params.zT - self.P / params.beta
+        elif zT_given:
+            if fields and np.shape(params.zT) not in ((), (self.grid_ny, self.grid_nx)):
+                raise ValueError("zT with a P or beta field must be a scalar or an (ny, nx) field; "
+                                 f"got shape {np.shape(params.zT)}")
+            if fields and self._P_series is not None:   # lazy: refused, not built; upgrade path: divide by the field below
+                raise ValueError("a beta field with zT and a P series is not supported: give zELA instead")
+            self.zELA = params.zT - self._P_static / self._beta_static
         else:
             self.zELA = params.zELA
 
@@ -1009,7 +1038,8 @@ class siim:
             self._zELA_field = None
             if timed:   # the series rule for the analytical scalar: its most glaciated step
                 self.zELA = float(self._zELA_series.reshape(self.nt, -1).mean(axis=1).min())
-        self.zT = self.zELA + self.P / self.beta
+        # with fields the given zT, not one rebuilt from the means (mean(1/beta) != 1/mean(beta))
+        self.zT = float(np.mean(params.zT)) if zT_given and fields else self.zELA + self.P / self.beta
 
         # uplift — scalar, (nt,), (ny, nx), or (nt, ny, nx) array.
         if np.isscalar(params.U):
@@ -1646,6 +1676,12 @@ class siim:
                 "per-side bl (a dict) is in-house-driver only: the xsimlab "
                 "adapter's glacial_spl__bl is a single scalar per step. Run "
                 "with driver='inhouse' (the default).")
+        if (self.beta_abl is not None or self._beta_field is not None
+                or self._P_field is not None):
+            raise NotImplementedError(
+                "beta_abl and P / beta fields are in-house-driver only: the "
+                "xsimlab adapter's glacial_flow takes one scalar beta and P. "
+                "Run with driver='inhouse' (the default).")
         if self._zELA_series is not None and self._zELA_series.ndim == 3:
             raise NotImplementedError(
                 "an (nt, ny, nx) zELA series is in-house-driver only: the "
@@ -1864,6 +1900,16 @@ class siim:
         return None
 
     @property
+    def _P_static(self):
+        """The run's static P: the (ny, nx) field when one was given, else the scalar."""
+        return self.P if self._P_field is None else self._P_field
+
+    @property
+    def _beta_static(self):
+        """The run's beta: the (ny, nx) field when one was given, else the scalar."""
+        return self.beta if self._beta_field is None else self._beta_field
+
+    @property
     def _zELA_static(self):
         """The run's static zELA: the (ny, nx) field when one was given, else the scalar."""
         return self.zELA if self._zELA_field is None else self._zELA_field
@@ -1915,7 +1961,7 @@ class siim:
             law_code=law_code, gp=gp, hc_over_H=float(gp.hc_over_H),
             alpha_g=float(gp.alpha_g), widening_factor=self.widening_factor,
             # physics knobs
-            beta=self.beta, width_hack_k=self.width_hack_k,
+            beta=self._beta_static, beta_abl=self.beta_abl, width_hack_k=self.width_hack_k,
             width_hack_p=self.width_hack_p, D=self.D,
             toe_slope_correction_2d=self.toe_slope_correction_2d,
             footprint_from_H=self.footprint_from_H,
@@ -1942,7 +1988,7 @@ class siim:
             # forcing series / scalars
             zELA_series=self._zELA_series,
             zELA=self._zELA_static,
-            runoff_series=self._P_series, P=self.P,
+            runoff_series=self._P_series, P=self._P_static,
             bl_series=self._bl_series, bl=self.bl, bl_sides=self._bl_sides,
             bbu_static=bbu_static, bbu_series=bbu_series,
             # injected seams

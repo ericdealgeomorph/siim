@@ -49,14 +49,15 @@ def level_threads(active=True):
     schedules them); ``active=False`` (the serial eroder) leaves it alone.
 
     Under D-inf and MFD routing the eroder opens one parallel region per
-    drainage level above its size cutoff, each a few hundred
-    nodes, so its fork/join cost grows with the thread count and the slower
+    drainage level (with ``slope_normalise``, per level above its size
+    cutoff), each a few hundred nodes, so its fork/join cost grows with the
+    thread count and the slower
     efficiency cores hold every level back (ED-168: 4 threads beat 8 and 10 on
     the 101 x 101 grid, on both layers, on a 4 P + 6 E core laptop). Every
     other parallel kernel keeps the caller's count. The single-flow subtree
     schedule (one region for each walk pass and one for the eroder) runs under
-    the same count. The count is never
-    raised above the caller's (``NUMBA_NUM_THREADS`` or
+    the same count. The count is never raised above the caller's
+    (``NUMBA_NUM_THREADS`` or
     ``numba.set_num_threads``) and is restored on exit."""
     p = performance_cores() if active else None
     # the serial eroder never asks numba: that would launch its thread pool
