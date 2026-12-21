@@ -11,8 +11,9 @@ from ._output import output_path
 from ._core.solvers import (  # shared scalar Newton solvers / H-closures (unified)
     _solve_ice_thickness_power_analytical, _solve_ice_thickness_coulomb,
     _solver_fluvial, _solver_glacial, _solver_glacial_power,
-    _solver_glacial_coulomb,
-    LAW_EFFEXP, LAW_POWER, LAW_COULOMB,
+    _solver_glacial_coulomb, _solver_glacial_scale_coulomb,
+    _scale_coulomb_ktub, _solve_H_scale_coulomb,
+    LAW_EFFEXP, LAW_POWER, LAW_COULOMB, LAW_SCALE_COULOMB,
 )
 from ._core.skeleton import (  # 1D joint walk + fill + implicit border step
     _diag_walk, _implicit_border_step, _lake_fill_1d)
@@ -135,9 +136,9 @@ class siim:
         study's §7 Q5 choice)."""
         keys = ("P", "beta", "k_h", "d", "sigma", "n", "m", "Ko",
                 "Ac", "alpha_g", "lambda_p", "lambda_c", "mu", "nu", "lam",
-                "k", "sliding_law", "ce", "tau_c", "left_bc", "right_bc",
+                "k", "sliding_law", "ce", "xi", "tau_c", "left_bc", "right_bc",
                 "xo", "L", "nx", "U", "zELA", "hc_over_H")
-        return {k: getattr(self, k) for k in keys}
+        return {**{k: getattr(self, k) for k in keys}, 'sliding_law': self._ss_law}
 
     def set_and_check_parameters(self, user_params):
         # default parameters
@@ -194,6 +195,7 @@ class siim:
             "alpha_g": _constants.ALPHA_G,
             "lambda_p": _constants.LAMBDA_P,  # eff-exp/power critical ice thickness [m]
             "lambda_c": None,     # regularized Coulomb sliding length; default constants.LAMBDA_C
+            "Lambda_c": _constants.LAMBDA_C_SCALE,  # 'scale-coulomb' slip scale [shear depths tau/(rho g)]
             # SS flux exponent in U = Co Q^mu S^nu. For exact power/Coulomb
             # numerics an explicit override is analytical-only and warns.
             "mu": None,
@@ -208,8 +210,9 @@ class siim:
             # high surfaces it permits unphysical accumulation rates that
             # can latch a permanent whole-domain ice dome.
             "cap_ice_accumulation": True,
-            "sliding_law": _constants.DEFAULT_SLIDING_LAW,    # "eff-exp", "power", or "coulomb"
+            "sliding_law": _constants.DEFAULT_SLIDING_LAW,    # "eff-exp", "power", "coulomb" or "scale-coulomb"
             "ce": _constants.CE,     # glacial erosion coefficient for power/coulomb laws
+            "xi": _constants.XI,     # erosion-law scale exponent: Eg = ce (kt ub (Qg/Q_XI_REF)^-xi)^ell
             "tau_c": _constants.TAU_C,  # maximum shear stress (Pa) for coulomb law
             "coulomb_clamp": _constants.COULOMB_CLAMP,  # minimum relative gap from the pole: the H solvers' bracket stops there
             "border_bed_uplift": None,  # mode B: uplift rate (m/yr) applied to the bed at
@@ -250,10 +253,24 @@ class siim:
             # toe where H ∝ S^(-2/3) can produce sharp transitions. None or 0
             # disables.
             "H_diffusivity": None,
+            # Mode-B implicit ice-thickness relaxation timescale tau_H [yr]
+            # (constants.H_RELAX_TAU = None: off, instantaneous joint walk bit
+            # for bit). A positive float or 'auto' (= max(H_RELAX_AUTO_FACTOR *
+            # hc_over_H * max(H), max(z) - zELA) / mean(|U|)) integrates
+            # tau_H * dH/dt = H_closure(Qg, S) - H implicitly inside _diag_walk
+            # (with continuous melt where Qg = 0), preserving the exact mode-B
+            # steady state while stabilizing overdeepened toes and suppressing
+            # bare-ramp dome-latching.
+            "H_relax_tau": _constants.H_RELAX_TAU,
             # Toe slope correction (modes A and B, on by default): the upwind
             # step exact for the singular toe surface; False is the uncorrected
             # toe step, bit for bit. See siim1d.siim._toe_cells.
             "toe_slope_correction": _constants.TOE_SLOPE_CORRECTION,
+            # Mode-B toe bed gate (constants.TOE_BED_GATE, on): the last
+            # icy node takes the last-node term only on a bed above the bare
+            # reach below it. False = the ungated toe step, bit for bit (use
+            # it for scale-coulomb at xi > 0). See siim1d.siim._toe_cells.
+            "toe_bed_gate": _constants.TOE_BED_GATE,
             # Solver warm starts (constants.WARM_START); False = the cold
             # path, bit for bit.
             "warm_start": _constants.WARM_START,
@@ -482,8 +499,26 @@ class siim:
         self.lambda_c = params.lambda_c if params.lambda_c is not None else _constants.LAMBDA_C
         self.alpha_g = params.alpha_g  # glacial channel aspect ratio
         self.ce = params.ce  # glacial erosion coefficient
+        # Scale exponent of the erosion law (power/coulomb): the efficiency
+        # falls with ice flux as (Qg/Q_XI_REF)^(-xi*ell). self.mu/phi/Co stay
+        # the sliding law's; the analytical reference applies the shift.
+        # (its range, 0 <= xi < 1, is checked by the analytical reference built in __init__)
+        self.xi = float(params.xi)
+        if self.xi != 0.0 and self.sliding_law not in ('power', 'coulomb', 'scale-coulomb'):
+            raise ValueError("xi applies to the ub-based erosion law of "
+                             "sliding_law='power', 'coulomb' or 'scale-coulomb'; "
+                             f"under {self.sliding_law!r} set mu instead")
+        # slip scale of the scale-dependent Coulomb law (shear depths)
+        self.Lambda_c = float(params.Lambda_c)
+        # lazy: the law of the steady-state exponents and analytical reference; scale-coulomb
+        # takes the Coulomb one, its saturated limit (tau = tau_c), until step 3 of plan
+        # scale-coulomb builds the tau(U/ce, Lambda_c, tau_c) reference
+        self._ss_law = 'coulomb' if self.sliding_law == 'scale-coulomb' else self.sliding_law
+        if self.sliding_law == 'scale-coulomb':
+            _constants.check_range('Lambda_c', self.Lambda_c, 0.0)
         self.tau_c = params.tau_c  # maximum shear stress (Pa) for coulomb law
         self.coulomb_clamp = params.coulomb_clamp
+        self.lam_tau = self.tau_c / (RHO_ICE * GRAVITY)   # shear depth at tau_c [m]
         self.border_bed_uplift = (None if params.border_bed_uplift is None
                                   else float(params.border_bed_uplift))
 
@@ -504,7 +539,7 @@ class siim:
                 "Both 'nu' and 'ell' were provided; 'ell' takes precedence and "
                 "'nu' is ignored (re-derived from ell by the sliding-law relations).",
                 UserWarning, stacklevel=2)
-        if self.sliding_law == 'coulomb':
+        if self._ss_law == 'coulomb':
             c = derive_coulomb(self.ce, self.alpha_g, self.tau_c,
                                self.rho_g, self.g,
                                nu=params.nu, ell=params.ell)
@@ -512,8 +547,9 @@ class siim:
             c = derive_power(self.ce, self.cg, self.lambda_p, self.alpha_g,
                              nu=params.nu, ell=params.ell)
         self.ell, self.nu, self.mu, self.phi, self.Co = c
+        self.xi_ell = self.xi * self.ell        # the erosion law's flux-exponent shift
         if params.mu is not None:
-            if self.sliding_law in {'power', 'coulomb'}:
+            if self.sliding_law in {'power', 'coulomb', 'scale-coulomb'}:
                 warnings.warn(
                     f"Explicit 'mu' with sliding_law={self.sliding_law!r} is "
                     "retained for the analytical steady-state interpretation "
@@ -527,7 +563,7 @@ class siim:
             # effective-exponent numerical law and analytical/reporting state.
             # The exact power kernel derives its own exponent and prefactor;
             # Coulomb's Co depends on ell and is unchanged by a mu-only override.
-            if self.sliding_law != 'coulomb':
+            if self._ss_law != 'coulomb':
                 self.Co = Co_power(self.ce, self.cg, self.lambda_p,
                                    self.alpha_g, self.mu)
 
@@ -542,7 +578,7 @@ class siim:
         # 'B' = z_b + hc_over_H*H tracking).
         # Surface-evolution mode: 'A' (z-tracking) or 'B' (bed + thickness
         # tracking with the channel-floor surface convention).
-        # Mode 'B' is implemented for all three sliding laws (eff-exp, power, coulomb).
+        # Mode 'B' is implemented for every law in constants.SLIDING_LAWS_1D.
         self.mode = _constants.normalize_mode(params.mode)
         if self.mode in ('C', 'D'):
             raise ValueError(
@@ -566,6 +602,22 @@ class siim:
 
         self.toe_slope_correction = bool(params.toe_slope_correction)
         self.phi_toe = self._toe_phi()
+        if self.toe_slope_correction and self.phi_toe >= 1.0:
+            # scale-coulomb's sliding-dominated toe, phi_t = 4/3 - 2 xi: the
+            # correction's c(q) needs phi_t < 1 (xi > 1/6)
+            warnings.warn(f"toe_slope_correction is off: the toe exponent "
+                          f"phi_t = {self.phi_toe:.3g} >= 1 (sliding_law="
+                          f"{self.sliding_law!r}, xi={self.xi:g})", UserWarning, stacklevel=3)
+            self.toe_slope_correction = False
+        if not isinstance(params.toe_bed_gate, (bool, np.bool_)):
+            raise ValueError(f"toe_bed_gate must be True or False, got {params.toe_bed_gate!r}")
+        self.toe_bed_gate = bool(params.toe_bed_gate)
+        if self.toe_bed_gate and self._mode_B_active and self.xi > 0.0:
+            # xi > 0 settles its toe on an overdeepening, which the gate leaves
+            # uncorrected: the steady state moves off mode A (73-91 m in z at 5/9)
+            warnings.warn(f"toe_bed_gate is on with xi={self.xi:g} > 0: the mode-B steady state "
+                          "can sit off mode A; pass toe_bed_gate=False to match it",
+                          UserWarning, stacklevel=3)
         if not isinstance(params.warm_start, (bool, np.bool_)):
             raise ValueError(f"warm_start must be True or False, got {params.warm_start!r}")
         self.warm_start = bool(params.warm_start)
@@ -578,6 +630,25 @@ class siim:
             # the eff-exp eroders erode glacially where Kg*Qg**mu > 0: at
             # mu = 0 that is every node, ice or not
             raise ValueError("fluvial_only needs mu > 0 under sliding_law='eff-exp'")
+
+        # Mode-B implicit ice-thickness relaxation timescale tau_H [yr].
+        tau_in = params.H_relax_tau
+        if tau_in is None:
+            self.H_relax_tau = None
+        elif isinstance(tau_in, str):
+            if tau_in != 'auto':
+                raise ValueError(
+                    f"H_relax_tau must be None, 'auto', or a non-negative float; got {tau_in!r}")
+            self.H_relax_tau = 'auto'
+        elif isinstance(tau_in, (bool, np.bool_)):
+            raise ValueError(
+                f"H_relax_tau must be None, 'auto', or a non-negative float; got {tau_in!r}")
+        else:
+            tau_val = float(tau_in)
+            _constants.check_range('H_relax_tau', tau_val, 0.0, inclusive=True)
+            self.H_relax_tau = None if tau_val == 0.0 else tau_val
+        if self.H_relax_tau is not None and not self._mode_B_active:
+            raise ValueError("H_relax_tau needs mode='B'")
 
     @property
     def run_id(self):
@@ -662,9 +733,11 @@ class siim:
         if self.sliding_law == "power":
             return LAW_POWER, GlacialParams(
                 cg=self.cg, lambda_p=self.lambda_p, hc_over_H=self.hc_over_H)
-        elif self.sliding_law == "coulomb":
-            return LAW_COULOMB, GlacialParams(
-                cg=self.cg, lambda_c=self.lambda_c, tau_c=self.tau_c,
+        elif self.sliding_law in ("coulomb", "scale-coulomb"):
+            scale = self.sliding_law == "scale-coulomb"
+            # lazy: lambda_c carries Lambda_c for scale-coulomb (see solvers._modeb_closure)
+            return LAW_SCALE_COULOMB if scale else LAW_COULOMB, GlacialParams(
+                cg=self.cg, lambda_c=self.Lambda_c if scale else self.lambda_c, tau_c=self.tau_c,
                 coulomb_clamp=self.coulomb_clamp, rho_g_g=self.rho_g * self.g,
                 hc_over_H=self.hc_over_H)
         return LAW_EFFEXP, GlacialParams(
@@ -674,8 +747,9 @@ class siim:
         """phi_t, the exponent of the singular toe surface S ~ s^-phi_t (s the
         distance from the terminus), for this run's law: power 1/3, Coulomb
         1/2, effective exponent mu/nu. One source with siim2d, where the
-        derivation lives: siim._core.toe.thin_ice_phi."""
-        return thin_ice_phi(self.sliding_law, self.phi)
+        derivation lives: siim._core.toe.thin_ice_phi (with the erosion-law
+        scale exponent xi)."""
+        return thin_ice_phi(self.sliding_law, self.phi, xi=self.xi)
 
     def _toe_cells(self):
         """The toe slope correction for this step, from the flux just solved:
@@ -709,7 +783,18 @@ class siim:
         beside it the receiver is the outlet itself, with no downstream rise to
         extend, and one cell further the rise would be read off the outlet's
         raw bed, which the mode-B walk sees but the kernels' working surface
-        (border floored at bl, lakes filled) does not. Where the
+        (border floored at bl, lakes filled) does not. In mode B, node j takes
+        the last-node term only when its bed sits strictly above the full
+        extended bare reach, zb[j] > zb[r] + rise (rise = max(zb[r] - zb[r - up], 0)
+        when extending, 0 within two cells of the outlet), keeping the
+        uncorrected step (cs = 1, wx = 0; interior c(q) kept) otherwise. That
+        condition depends on zb alone (no zeta/Qg switch chatter) and ensures
+        a = zb[j] - z_toe > 0 for every zeta in [0, 1]: when the bed is
+        overdeepened or gentler than the bare reach below it, a <= 0 puts the
+        closure in the bed-depression regime where L = dx / cs = zeta * dx / (1 - phi)
+        varying linearly with Qg multiplies the fixed-bed Jacobian eigenvalue by
+        1 + d(ln F)/d(ln S) (4x in power law, 5x-34x near the Coulomb yield
+        stress). Mode A is unchanged, and toe_bed_gate=False drops the gate. Where the
         corrected slope is no steeper than the bare slope it was extended
         along (not positive, without an extension), _toe_slope and the
         kernels take the uncorrected step (_toe_receiver). cs = 1, wx = 0
@@ -738,13 +823,18 @@ class siim:
                 if not lo <= blk[-1] <= hi or not (self.Qg[blk] > 0.0).all():
                     continue                     # a glacier the grid does not resolve: the uncorrected step
                 r = j - up
+                extend = 0 < r - up < self.nx - 1   # r or r - up an outlet: wx = 0
+                if self._mode_B_active and self.toe_bed_gate:
+                    rise = max(self.zb[r] - self.zb[r - up], 0.0) if extend else 0.0
+                    if self.zb[j] <= self.zb[r] + rise:
+                        continue                 # overdeepened or gentler-than-bare bed: keep cs=1, wx=0
                 xj, xr = xi(j), xi(r)
                 i1 = Qj * xj ** (self.d * (self.sigma - 1.0)) / pre
                 i0 = i1 + 0.5 * (xr ** (dsig - 1.0) * self.B[r]
                                  + xj ** (dsig - 1.0) * self.B[j]) * (xr - xj)
                 zeta = max(i1 / (i1 - i0) if i0 < 0.0 else 1.0, _constants.TOE_ZETA_MIN)
                 cs[j] = (1.0 - phi) / zeta
-                if 0 < r - up < self.nx - 1:     # r or r - up an outlet: wx = 0
+                if extend:
                     wx[j] = 1.0 - zeta
         return cs, wx
 
@@ -757,6 +847,39 @@ class siim:
         cs, wx = toe
         _toe_slope_nodes(zs, slope, np.flatnonzero((cs != 1.0) | (wx > 0.0)),
                          self.didx_l, self.dx, cs, wx)
+
+    def _H_relax_weight(self):
+        """Backward-Euler weight ``w = dt / (dt + tau_H)`` in ``(0, 1]`` for
+        mode-B implicit thickness relaxation (``H_relax_tau``). Returns ``1.0``
+        when disabled (instantaneous walk, bit for bit). For ``'auto'``,
+        ``tau_H = max(H_RELAX_AUTO_FACTOR * hc_over_H * max(H), max(z) - zELA)
+        / mean(|U_interior|)`` — the larger of the ice-column carving timescale
+        and the above-ELA topographic adjustment timescale, so glaciation onset
+        from a bare high ramp is also smooth (``w = 1.0`` when ``U`` or both
+        relief scales vanish)."""
+        if self.H_relax_tau is None:
+            return 1.0
+        if self.H_relax_tau == 'auto':
+            fj = self._forcing_idx
+            if self.right_bc == 'reflecting':
+                sl = slice(1, None)
+            elif self.left_bc == 'reflecting':
+                sl = slice(None, -1)
+            else:
+                sl = slice(1, -1)
+            U_scale = float(np.mean(np.abs(self.U_matrix[sl, fj])))
+            if U_scale <= 0.0:
+                return 1.0
+            H_scale = float(np.max(self.H))
+            z_above = max(float(np.max(self.z)) - float(self.zELA_run[fj]), 0.0)
+            relief = max(_constants.H_RELAX_AUTO_FACTOR * self.hc_over_H * H_scale,
+                         z_above)
+            if relief <= 0.0:
+                return 1.0
+            tau = relief / U_scale
+        else:
+            tau = self.H_relax_tau
+        return 1.0 if tau <= 0.0 else self.dt / (self.dt + tau)
 
     def calculate_ice_thickness(self):
         """
@@ -779,14 +902,19 @@ class siim:
         # z_s = zb + hc_over_H*H jointly per node (tight closure), dispatched
         # by sliding law.
         if self._mode_B_active:
-            if self.sliding_law not in _constants.SLIDING_LAWS:
+            if self.sliding_law not in _constants.SLIDING_LAWS_1D:
                 raise ValueError(
                     f"Mode B not implemented for sliding_law='{self.sliding_law}'.")
             law_code, p = self._glacial_params_and_code()
+            w = self._H_relax_weight()
             _diag_walk(self.zb, self.Qg, self.H, law_code, p,
                        self.dx, self.didx_l, self.didx_r, self.nx, *(toe or ()),
-                       warm_H=self.warm_start)
+                       warm_H=self.warm_start, relax_w=w)
+            bare = self.Qg <= 0.0
+            H_melt = self.H[bare] if w < 1.0 else None
             self._diffuse_interior_1d(self.H, self.H_diffusivity)
+            if H_melt is not None:
+                self.H[bare] = H_melt            # relaxed: bare cells keep the walk's melt, not diffused-in ice
             np.maximum(self.H, 0.0, out=self.H)
             zs = self.zb + self.hc_over_H * self.H
             ice_surface_slope = np.zeros_like(self.x)
@@ -797,7 +925,8 @@ class siim:
             if toe is not None:
                 self._toe_slope(zs, ice_surface_slope, toe)
             np.clip(ice_surface_slope, 0.0, None, out=ice_surface_slope)
-            self.H[self.Qg == 0] = 0.0
+            if w >= 1.0:
+                self.H[self.Qg == 0] = 0.0
             self.H[self.H < 0] = 0.0
             self.H[~np.isfinite(self.H)] = 0.0
             # Outlet diagnostics: fixed-gradient outflow — the slope at a
@@ -853,6 +982,11 @@ class siim:
                     D[self.didx_r:], a[self.didx_r:], self.lambda_c, self.coulomb_clamp,
                     H0_arr=self.H[self.didx_r:] if self.warm_start else None)
 
+        elif self.sliding_law == "scale-coulomb":
+            self.H = _solve_H_scale_coulomb_vec(
+                self.Qg, ice_surface_slope, self.cg, self.Lambda_c,
+                self.lam_tau, self.coulomb_clamp)
+
         elif self.sliding_law == "eff-exp":
             # eff-exp H closed-form: H = (Qg/(cg*lambda_p^(3/2)*S^3))^(2/9)
             with np.errstate(divide='ignore', invalid='ignore'):
@@ -885,6 +1019,12 @@ class siim:
             # velocity stays finite and positive at/above the yield stress.
             y = np.minimum((self.tau / self.tau_c) ** 3, 1.0 - self.coulomb_clamp)
             self.ub = self.kt * (2.0 * self.Ac / 5.0) * self.lambda_c * self.tau_c**3 * y / (1.0 - y)
+        elif self.sliding_law == "scale-coulomb":
+            # u_b = u_d (Lambda_c S)^(-3/2)/(1 - y), y clamped as for Coulomb
+            y = np.minimum((self.tau / self.tau_c) ** 3, 1.0 - self.coulomb_clamp)
+            with np.errstate(divide='ignore', invalid='ignore'):
+                self.ub = (self.kt * (2.0 * self.Ac / 5.0) * self.tau**3 * self.H
+                           * (self.Lambda_c * ice_surface_slope) ** -1.5 / (1.0 - y))
         else:  # power, eff-exp
             with np.errstate(divide='ignore', invalid='ignore'):
                 self.ub = self.kt * (2.0 * self.Ac / 5.0) * self.tau**3 * self.lambda_p**2 / self.H
@@ -921,9 +1061,15 @@ class siim:
                     self.zb[b] = min(self.zb[b] + U_b * self.dt, bl)
                 continue
             S_arr = max(_constants.S_FLOOR_BC, (zs[nb2] - zs[nb]) / self.dx)
-            E = _modeb_border_erosion(law_code, self.Qg[b], S_arr, self.H[b],
-                                      self.Co, self.mu, self.nu, self.ce,
-                                      self.cg, self.alpha_g, self.lambda_p)
+            ce_b = self.ce * (self.Qg[b] / _constants.Q_XI_REF) ** (-self.xi_ell)
+            if law_code == LAW_SCALE_COULOMB:     # E = ce_b (kt u_b)^ell on (H_b, S_arr)
+                E = ce_b * _scale_coulomb_ktub(self.H[b], S_arr, self.cg / self.alpha_g,
+                                               self.Lambda_c, self.lam_tau,
+                                               self.coulomb_clamp) ** self.ell
+            else:
+                E = _modeb_border_erosion(law_code, self.Qg[b], S_arr, self.H[b],
+                                          self.Co, self.mu, self.nu, ce_b,
+                                          self.cg, self.alpha_g, self.lambda_p)
             if self.flotation_gate:
                 self.zb[b] = _implicit_border_step(
                     self.zb[b], U_b, E, self.dt, self.H[b], self.hc_over_H,
@@ -958,10 +1104,12 @@ class siim:
             Kf = (self.dt / self.dx**self.n) * self.Ko
             Kg_prefactor = ((self.dt / self.dx**t) * self.ce
                             * (self.cg * self.lambda_p**2
-                               / (self.alpha_g**2.0)) ** (self.ell / 2.0))
+                               / (self.alpha_g**2.0)) ** (self.ell / 2.0)
+                            * _constants.Q_XI_REF ** self.xi_ell)
             _power_erode(self.z, self.z_o, self.Qf, self.Qg, self.H,
                          Kf, Kg_prefactor, self.m, self.nx, self.n, t,
-                         self.lambda_p, self.didx_l, self.didx_r, *toe)
+                         self.lambda_p, self.didx_l, self.didx_r, *toe,
+                         xi_ell=self.xi_ell)
 
         elif self.sliding_law == "coulomb":
             # Regularized Coulomb. H and R are re-solved inside the z-Newton;
@@ -971,6 +1119,7 @@ class siim:
             Kf = (self.dt / self.dx**self.n) * self.Ko
             A_const = (self.ce
                        * (self.cg ** 0.4 / self.alpha_g) ** self.ell
+                       * _constants.Q_XI_REF ** self.xi_ell
                        * self.dt / (self.dx ** t))
             # warm start: the Newtons start from the previous step's erosion,
             # z_o - E_prev*dt (self.erosion_rate still holds it here; zero on
@@ -982,11 +1131,21 @@ class siim:
                               self.coulomb_clamp,
                               self.didx_l, self.didx_r, *toe,
                               E_prev=self.erosion_rate if self.warm_start else None,
-                              dt=self.dt, warm_H=self.warm_start)
+                              dt=self.dt, warm_H=self.warm_start,
+                              xi_ell=self.xi_ell)
+
+        elif self.sliding_law == "scale-coulomb":
+            _scale_coulomb_erode(
+                self.z, self.z_o, self.Qf, self.Qg,
+                (self.dt / self.dx**self.n) * self.Ko,
+                self.dt * self.ce * (self.cg / self.alpha_g) ** self.ell,
+                self.m, self.nx, self.n, self.ell, self.xi_ell, _constants.Q_XI_REF,
+                self.cg, self.Lambda_c, self.lam_tau,
+                self.coulomb_clamp, self.dx, self.didx_l, self.didx_r, *toe)
 
         else:
             raise ValueError(f"Unknown sliding_law: '{self.sliding_law}'. "
-                             "Options: 'eff-exp', 'power', 'coulomb'")
+                             "Options: 'eff-exp', 'power', 'coulomb', 'scale-coulomb'")
 
         # calculate erosion rate in-place
         np.subtract(self.z_o, self.z, out=self.erosion_rate)
@@ -1549,7 +1708,7 @@ class siim_plotter(ProfileMethods):
             **values, zb=m.zb_out.T, x=m.x / 1e3, times=m.output_times,
             ela=m.zELA_out, uplift=m.U_matrix[:, m.output_steps].T,
             water_level=m.bl_run[m.output_steps],
-            tau_c=m.tau_c if m.sliding_law == 'coulomb' else None, context='',
+            tau_c=m.tau_c if m.sliding_law in ('coulomb', 'scale-coulomb') else None, context='',
         )
 
     def _analytical_overlay(self, bistable):
@@ -2284,12 +2443,13 @@ def _nonlinear_erode(z, zo, Qf, Qg, Kf, Kg, m, mu, nx, n, nu, didx_l, didx_r,
 
 @numba.njit(cache=True)
 def _power_erode(z, zo, Qf, Qg, H, Kf, Kg_prefactor, m, nx, n, t, lambda_p,
-                 didx_l, didx_r, cs=None, wx=None):
+                 didx_l, didx_r, cs=None, wx=None, xi_ell=0.0):
     """
     Power sliding law erosion.
     Kg_prefactor = (dt / dx^t) * c_e * (kt * (2*Ac/5) * lambda_p^2 * (rho_g*g)^3 / alpha_g)^(ell/2)
-    G_o,i = Kg_prefactor * (Qg_i / (1 + (H_i/lambda_p)^2))^(ell/2)
-    where ell = 2*t/3
+                   * Q_XI_REF^(xi*ell)
+    G_o,i = Kg_prefactor * (Qg_i / (1 + (H_i/lambda_p)^2))^(ell/2) * Qg_i^(-xi*ell)
+    where ell = 2*t/3 and xi_ell = xi*ell (0: the standard law, bit for bit)
     """
     ell_half = t / 3.0  # ell/2 = t/3
     if didx_l >= 0:
@@ -2297,6 +2457,8 @@ def _power_erode(z, zo, Qf, Qg, H, Kf, Kg_prefactor, m, nx, n, t, lambda_p,
             if Qg[i] > 0.0:
                 rheology_factor = 1.0 + (H[i] / lambda_p) ** 2
                 Gi = Kg_prefactor * (Qg[i] / rheology_factor) ** ell_half
+                if xi_ell != 0.0:
+                    Gi *= Qg[i] ** (-xi_ell)
                 zr, c = _toe_receiver(z, zo[i], i, 1, cs, wx)
                 if c != 1.0:
                     Gi *= c ** t
@@ -2309,6 +2471,8 @@ def _power_erode(z, zo, Qf, Qg, H, Kf, Kg_prefactor, m, nx, n, t, lambda_p,
             if Qg[i] > 0.0:
                 rheology_factor = 1.0 + (H[i] / lambda_p) ** 2
                 Gi = Kg_prefactor * (Qg[i] / rheology_factor) ** ell_half
+                if xi_ell != 0.0:
+                    Gi *= Qg[i] ** (-xi_ell)
                 zr, c = _toe_receiver(z, zo[i], i, -1, cs, wx)
                 if c != 1.0:
                     Gi *= c ** t
@@ -2337,17 +2501,18 @@ def _power_erode(z, zo, Qf, Qg, H, Kf, Kg_prefactor, m, nx, n, t, lambda_p,
 def _coulomb_erode(z, zo, Qf, Qg, Kf, A_const, m, nx, n, ell, t,
                       cg, rho_g_g, tau_c, lambda_c, dx, clamp,
                       didx_l, didx_r, cs=None, wx=None,
-                      E_prev=None, dt=0.0, warm_H=False):
+                      E_prev=None, dt=0.0, warm_H=False, xi_ell=0.0):
     """
     Regularized Coulomb sliding law erosion.
-    A_const = ce * (cg^(2/5)/alpha_g)^ell * dt / dx^t   (node-independent)
-    Per-node Qg^(3*ell/5) and the (H, R)-dependent mass factor are applied inside.
+    A_const = ce * (cg^(2/5)/alpha_g)^ell * Q_XI_REF^(xi*ell) * dt / dx^t   (node-independent)
+    Per-node Qg^(3*ell/5 - xi*ell) and the (H, R)-dependent mass factor are applied
+    inside (xi_ell = xi*ell, the erosion law's scale term; 0: the standard law).
     With kt now inside cg, no explicit kt factor enters here.
     Warm starts (None/False = cold): ``E_prev`` (the previous step's erosion
     rate, step ``dt``) starts each glacial Newton at ``zo - E_prev*dt``;
     ``warm_H`` its inner H solves from the previous residual's.
     """
-    exp_Q = 3.0 * ell / 5.0
+    exp_Q = 3.0 * ell / 5.0 - xi_ell
     if didx_l >= 0:
         for i in range(1, didx_l + 1):
             if Qg[i] > 0.0:
@@ -2420,3 +2585,43 @@ def _coulomb_erode(z, zo, Qf, Qg, Kf, A_const, m, nx, n, ell, t,
 # The per-law wrappers were dropped in the API refactor — the 1D model maps
 # sliding_law -> law_code and calls _diag_walk(law_code, p, ...) directly
 # (see _glacial_params_and_code + calculate_ice_thickness).
+
+
+# --- Scale-dependent Coulomb ('scale-coulomb') erosion ------------------------
+# The per-node step and its derivation: siim._core.solvers._solver_glacial_scale_coulomb.
+
+@numba.njit(cache=True)
+def _scale_coulomb_erode(z, zo, Qf, Qg, Kf, A_const, m, nx, n, ell, xi_ell, q_ref,
+                         cg, Lambda_c, lam_tau, clamp, dx, didx_l, didx_r,
+                         cs=None, wx=None):
+    """Scale-dependent Coulomb erosion, one implicit step.
+    A_const = dt ce (cg/alpha_g)^ell; per node A_pre = A_const (Qg/q_ref)^(-xi_ell)."""
+    for side in range(2):
+        if side == 0:
+            if didx_l < 0:
+                continue
+            nodes, up = range(1, didx_l + 1), 1
+        else:
+            if didx_r >= nx:
+                continue
+            nodes, up = range(nx - 2, didx_r - 1, -1), -1
+        for i in nodes:
+            if Qg[i] > 0.0:
+                zr, c = _toe_receiver(z, zo[i], i, up, cs, wx)
+                A_pre = A_const * (Qg[i] / q_ref) ** (-xi_ell)
+                z[i] = _solver_glacial_scale_coulomb(
+                    zo[i], zr, Qg[i], A_pre, ell, dx / c, cg, Lambda_c,
+                    lam_tau, clamp)
+            else:
+                z[i] = _solver_fluvial(zo[i], z[i - up], Kf * Qf[i] ** m, n)
+
+
+@numba.njit(cache=True)
+def _solve_H_scale_coulomb_vec(Qg, S, cg, Lambda_c, lam_tau, clamp):
+    """Mode-A thickness: the fixed-slope scale-Coulomb closure node by node."""
+    H = np.zeros(Qg.shape[0])
+    for i in range(Qg.shape[0]):
+        if Qg[i] > 0.0 and S[i] > 0.0:
+            H[i] = _solve_H_scale_coulomb(Qg[i], S[i], 1.0, 0.0, cg, Lambda_c,
+                                          lam_tau, clamp)
+    return H

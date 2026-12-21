@@ -54,9 +54,9 @@ _SAVE_REQUIRED_KEYS = frozenset({
 # it, with a warning (load).
 _REMOVED_PARAMS = {
     'routing_relax': (
-        "modes B, C and D damp the ice itself (inner_damping, default "
-        f"{_constants.MODE_BCD_INNER_DAMPING!r}); drop the key, or pass "
-        "inner_relax=1.0, inner_passes=1 for the undamped model"),
+        "modes B, C and D damp the ice itself (inner_damping; modes B and C "
+        "run undamped by default, mode D "
+        f"{_constants.MODE_D_INNER_DAMPING!r}); drop the key"),
 }
 
 
@@ -621,8 +621,9 @@ class siim:
             # How the passes commit: 'omega' (the uniform omega above) or an
             # adaptive preset damping only the flickering cells, down to the
             # preset's floor (constants.INNER_DAMPING_FLOORS). None = the
-            # mode's default: constants.MODE_BCD_INNER_DAMPING in modes B/C/D,
-            # except 'omega' when inner_relax is set; 'omega' in mode A.
+            # mode's default: constants.MODE_D_INNER_DAMPING in mode D, except
+            # 'omega' when inner_relax is set; 'omega' (undamped unless the
+            # dials say otherwise) in modes A, B and C.
             "inner_damping": None,
             # Routing-surface spatial filter (mode B/C sheet knob). f > 0 builds
             # the ROUTER GRAPH alone from a smoothed routing surface
@@ -786,14 +787,13 @@ class siim:
                 and _constants.normalize_flow_routing(params.flow_routing) == 'mfd'):
             params.parallel_erode = (_threads.threading_layer()
                                      in _constants.MFD_PARALLEL_ERODE_LAYERS)
-        # Damping (constants.INNER_DAMPINGS). Modes B/C/D default to
-        # constants.MODE_BCD_INNER_DAMPING, but an explicit inner_relax picks
-        # 'omega' (so inner_relax=1, inner_passes=1 is the undamped model).
-        # 'omega' fills each unset dial with the mode's (B/C:
-        # constants.MODE_BC_*; D: MODE_D_INNER_RELAX over one pass); an
-        # adaptive preset carries its floor in inner_relax, which is then not a
-        # dial (an explicit value equal to the floor, a round-trip, is
-        # accepted). Mode A has nothing to damp (the plain defaults).
+        # Damping (constants.INNER_DAMPINGS). Mode D defaults to
+        # constants.MODE_D_INNER_DAMPING, but an explicit inner_relax picks
+        # 'omega', which fills each unset dial with D's (MODE_D_INNER_RELAX over
+        # one pass). Modes A, B and C default to 'omega' at the plain dials
+        # (INNER_PASSES, INNER_RELAX): undamped. An adaptive preset (modes
+        # B/C/D) carries its floor in inner_relax, which is then not a dial (an
+        # explicit value equal to the floor, a round-trip, is accepted).
         # lazy: the floor in inner_relax keeps every "the commit can differ from
         # F" gate (inner_relax < 1: the closure-thickness row, the ice_speed
         # and diffusion warnings, the xsimlab refusal) working unchanged, but
@@ -803,8 +803,8 @@ class siim:
         relax_set = user_params.get('inner_relax') is not None
         damping = params.inner_damping
         if damping is None:
-            damping = (_constants.MODE_BCD_INNER_DAMPING
-                       if damped_mode and not relax_set else _constants.INNER_DAMPING)
+            damping = (_constants.MODE_D_INNER_DAMPING
+                       if self.regime_switch and not relax_set else _constants.INNER_DAMPING)
         if damping not in _constants.INNER_DAMPINGS:
             raise ValueError(f"inner_damping must be one of "
                              f"{_constants.INNER_DAMPINGS}, got {damping!r}.")
@@ -818,10 +818,8 @@ class siim:
                     f"inner_relax is the 'omega' preset's dial; "
                     f"inner_damping={damping!r} sets its own floor ({floor:.3g}).")
             params.inner_relax = floor
-        elif damped_mode:
-            omega_dials = ((_constants.MODE_D_INNER_RELAX, _constants.INNER_PASSES)
-                           if self.regime_switch else
-                           (_constants.MODE_BC_INNER_RELAX, _constants.MODE_BC_INNER_PASSES))
+        elif self.regime_switch:
+            omega_dials = (_constants.MODE_D_INNER_RELAX, _constants.INNER_PASSES)
             for key, value in zip(('inner_relax', 'inner_passes'), omega_dials):
                 if user_params.get(key) is None:
                     setattr(params, key, value)
@@ -2113,7 +2111,7 @@ class siim:
         and D; the ice surface in mode A) and the ``ice_thickness`` ``H`` (the
         width-mean depth) after the last step, the plate's previous ice column
         under ``flexure=True``, the adaptive damping's per-cell weight and
-        previous move (``inner_damping`` an adaptive preset, the B/C/D
+        previous move (``inner_damping`` an adaptive preset, mode D's
         default), mode D's relaxed channel/sheet state and the icy mask it was
         read on, plus the ``mode``, the ``grid`` (ny, nx, Ly, Lx), the
         ``boundary_status`` and the ``time`` it ended at. Pass it back as the
@@ -2277,8 +2275,8 @@ class siim:
                 f"{path} was run with {', '.join(dropped)}, which this version "
                 "removed: its stored outputs load unchanged, but the "
                 "reconstructed model (and any re-run) takes this version's "
-                "defaults in its place (modes B/C/D: inner_damping="
-                f"{_constants.MODE_BCD_INNER_DAMPING!r}).", RuntimeWarning, stacklevel=2)
+                "defaults in its place (modes B and C undamped, mode D "
+                f"inner_damping={_constants.MODE_D_INNER_DAMPING!r}).", RuntimeWarning, stacklevel=2)
         model = cls(params)
         model.ds_out = state['ds_out']
         model._unpack_outputs()
@@ -2397,7 +2395,7 @@ class siim:
         ``z`` along it is the ice surface the mode defines: in mode A the
         tracked surface itself; in modes B and C ``zb + hc_over_H*H``; in mode
         D ``zb + hc_cell*H`` (the per-cell datum). Under thickness damping
-        (``inner_damping``; modes B-D damp by default) the saved ``H`` blends
+        (``inner_damping``; mode D damps by default) the saved ``H`` blends
         each step's solve with the previous iterate, so this ``z`` can lag the
         surface the router used and rise along a routed trunk; an undamped run
         (``inner_damping='omega'``, ``inner_relax=1``, ``inner_passes=1``)

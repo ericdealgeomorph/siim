@@ -113,8 +113,10 @@ siim derives $\ell$. `sliding_law` picks `'power'` (default), `'coulomb'` or
 `'eff-exp'`; the power law's thickness scale is `lambda_p` (default 300 m), the
 Coulomb law's sliding length and yield stress are `lambda_c` (default 1000 m)
 and `tau_c` (default 100 kPa). {doc}`concepts` gives the equations and
-{doc}`choosing_glacial_parameters` the values to use. In 2D, `Ko=0` or `ce=0`
-switches fluvial or glacial erosion off.
+{doc}`choosing_glacial_parameters` the values to use. In 1D,
+`sliding_law='scale-coulomb'` and the erosion exponent `xi` (both off by
+default) make sliding and erosion depend on the glacier's size. In 2D, `Ko=0`
+or `ce=0` switches fluvial or glacial erosion off.
 
 ## Mode
 

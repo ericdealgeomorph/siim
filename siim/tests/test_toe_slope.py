@@ -355,3 +355,129 @@ def test_toe_two_cells_from_a_drowned_border_reads_no_border_bed(law):
     np.copyto(m.z_o, m.z)
     m.calculate_erosion()
     assert np.isfinite(m.z).all() and np.all(m.z <= m.z_o)
+
+
+@pytest.mark.pin
+@pytest.mark.parametrize('outlet', ['left', 'right'])
+@pytest.mark.parametrize('law', ['power', 'coulomb'])
+def test_mode_b_last_node_term_gates_on_bed_above_extended_bare_reach(law, outlet):
+    """In mode B, the last icy node takes (1 - phi)/zeta only when its bed sits strictly above the full extended bare
+    reach below it, zb[j] > zb[r] + rise (rise = max(zb[r] - zb[r - up], 0) when extending, 0 within two cells of an
+    outlet). On an overdeepened or gentler-than-bare bed, node j keeps (cs = 1, wx = 0) while interior icy nodes keep
+    c(q) and the mode-B walk still matches the explicit slope. Mode A is unaffected by zb."""
+    up = -1 if outlet == 'right' else 1
+    m, j, s = _toe_state(law, 0.4, outlet, mode='B')
+    r = j - up
+    m.zb = m.z.copy()
+    rise = max(m.zb[r] - m.zb[r - up], 0.0)
+    assert rise > 0.0
+    ice = _ice(m, j, outlet)
+    inner = ice[ice != j]
+
+    # Strictly above zb[r] + rise: last-node term active
+    m.zb[j] = m.zb[r] + rise + 1.0
+    cs, wx = m._toe_cells()
+    assert cs[j] == pytest.approx((1.0 - m.phi_toe) / 0.4, rel=1e-12)
+    assert wx[j] == pytest.approx(0.6, rel=1e-12)
+
+    # At or below zb[r] + rise (equal, gentler-than-bare, flat, adverse/overdeepened): gated off in mode B
+    for zb_j in (m.zb[r] + rise, m.zb[r] + 0.5 * rise, m.zb[r], m.zb[r] - 20.0):
+        m.zb[j] = zb_j
+        cs, wx = m._toe_cells()
+        assert cs[j] == 1.0 and wx[j] == 0.0
+        assert np.all(cs[inner] < 1.0) and not wx[inner].any()
+
+    # Walk <-> explicit slope consistency on the overdeepened bed
+    m.zb = m.z - 50.0 * (s > 0)
+    assert m.zb[j] < m.zb[r]
+    m._toe = m._toe_cells()
+    assert m._toe[0][j] == 1.0 and m._toe[1][j] == 0.0
+    m.calculate_ice_thickness()
+    H_b = m.H.copy()
+    m.z = m.zb + m.hc_over_H * H_b
+    m._mode_B_active = False
+    m.calculate_ice_thickness()
+    np.testing.assert_allclose(m.H[ice], H_b[ice], rtol=1e-8)
+
+    # Mode A ignores zb and keeps the last-node term on the same overdeepened bed
+    cs_a, wx_a = m._toe_cells()
+    assert cs_a[j] == pytest.approx((1.0 - m.phi_toe) / 0.4, rel=1e-12)
+    assert wx_a[j] == pytest.approx(0.6, rel=1e-12)
+
+    # Two cells from an outlet: extend is False, so the gate uses rise = 0 and never reads the border bed
+    m2, j2, _ = _toe_state(law, 0.4, outlet, mode='B', j_from_outlet=2)
+    r2 = j2 - up
+    b2 = r2 - up
+    m2.zb[r2] = 10.0
+    m2.zb[j2] = 11.0
+    m2.zb[b2] = -400.0
+    cs2, wx2 = m2._toe_cells()
+    assert wx2[j2] == 0.0 and cs2[j2] == pytest.approx((1.0 - m2.phi_toe) / 0.4, rel=1e-12)
+    m2.zb[j2] = 10.0
+    cs2_flat, wx2_flat = m2._toe_cells()
+    assert cs2_flat[j2] == 1.0 and wx2_flat[j2] == 0.0
+
+
+@pytest.mark.parametrize('law', ['power', 'coulomb'])
+def test_toe_bed_gate_false_is_the_ungated_step(law):
+    """toe_bed_gate=False drops the mode-B bed gate: on an overdeepened bed the last icy node keeps the last-node
+    term, as mode A does (the scale-coulomb xi > 0 setting). A non-bool is refused."""
+    m, j, _ = _toe_state(law, 0.4, 'left', mode='B')
+    m.zb = m.z.copy()
+    m.zb[j] = m.zb[j - 1] - 20.0                         # overdeepened: the gate would keep cs = 1, wx = 0
+    assert m._toe_cells()[0][j] == 1.0
+    m.toe_bed_gate = False
+    cs, wx = m._toe_cells()
+    assert cs[j] == pytest.approx((1.0 - m.phi_toe) / 0.4, rel=1e-12)
+    assert wx[j] == pytest.approx(0.6, rel=1e-12)
+    with pytest.raises(ValueError, match='toe_bed_gate'):
+        siim1d(dict(nt=2, T=1.0, progress_bar=False, toe_bed_gate=1))
+
+
+@pytest.mark.pin
+def test_mode_b_overdeepened_coulomb_toe_stays_stable():
+    """Overdeepened Coulomb mode B (ce=1e-6, U=1e-3, zELA=1529, cap=False): before gating the last-node term on
+    zb[j] > zb[r] + rise, L = zeta * dx / (1 - phi) amplified the fixed-bed Jacobian past 1 (1.66 at nx=501), causing
+    nx=201 to cycle 6 km and nx=501 to blow off exact steady state in ~60 steps. With the gate, nx=201 settles cleanly,
+    nx=501 stays locked to its steady state, and a forward-sloping R < 1 bed (ce=3e-7, U=3e-3) keeps the full sub-grid
+    correction and matches mode A."""
+    # 1. Overdeepened marginal Coulomb (nx=201) settles from parabolic IC instead of cycling 6 km
+    cfg201 = dict(sliding_law='coulomb', ce=1e-6, U=1e-3, zELA=1529.0, d=1.8, sigma=1.0,
+                  nx=201, L=5e4, T=6e6, nt=6001, nt_out=61, cap_ice_accumulation=False,
+                  mode='B', progress_bar=False)
+    m = siim1d(cfg201)
+    m.run()
+    Lt_tail = m.Lt_out[0, -20:]
+    assert np.isfinite(Lt_tail).all()
+    assert float(np.ptp(Lt_tail)) == 0.0
+    assert float(np.max(np.abs(m.erosion_rate[1:] - m.U))) < 1e-6
+
+    # 2. Overdeepened Coulomb at nx=501 stays locked to steady state (no fixed-bed blowup)
+    cfg501 = dict(cfg201, nx=501, T=4e6, nt=4001, nt_out=21)
+    ma = siim1d(dict(cfg501, mode='A'))
+    ma.run()
+    mb = siim1d(dict(cfg501, mode='B', T=5e5, nt=501, nt_out=51))
+    mb.initialize_simulation()
+    mb.z = ma.z.copy()
+    mb.zb = ma.zb.copy()
+    mb.H = ma.H.copy()
+    mb.locate_divide()
+    mb.calculate_ice_flux()
+    for tj in range(1, mb.nt):
+        mb.tj = tj
+        mb.step()
+    assert float(np.ptp(mb.Lt_out[0, -20:])) == 0.0
+    assert float(np.max(np.abs(mb.z_out[:, -1] - mb.z_out[:, -2]))) < 1e-2
+
+    # 3. Forward-sloping R < 1 bed keeps the full last-node correction and matches mode A
+    cfg_fwd = dict(sliding_law='coulomb', ce=3e-7, U=3e-3, zELA=1500.0, d=1.8, sigma=1.0,
+                   nx=201, L=5e4, T=4e6, nt=4001, nt_out=21, cap_ice_accumulation=False,
+                   progress_bar=False)
+    ma_f = siim1d(dict(cfg_fwd, mode='A'))
+    mb_f = siim1d(dict(cfg_fwd, mode='B'))
+    ma_f.run()
+    mb_f.run()
+    j = int(np.flatnonzero(mb_f.Qg > 0.0)[0])
+    assert mb_f._toe[0][j] != 1.0 and mb_f._toe[1][j] > 0.0
+    assert float(np.sqrt(np.mean((mb_f.z - ma_f.z) ** 2))) < 1e-2
+    assert float(np.sqrt(np.mean((mb_f.zb - ma_f.zb) ** 2))) < 1e-2

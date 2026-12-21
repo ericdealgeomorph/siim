@@ -83,7 +83,8 @@ def test_restart_continues_the_run_exactly(case):
     state = first.restart_state()
     assert state['mode'] == case[0] and state['time'] == _N * _DT
     assert ('regime_s' in state) == (case[0] == 'D')
-    assert ('damping_weight' in state) == (case[0] != 'A')     # the adaptive default
+    # gate: only mode D defaults to adaptive damping since 2026-12-12 (B/C undamped, Eric)
+    assert ('damping_weight' in state) == (case[0] == 'D')     # the adaptive default
     own_clock = case == 'C_plate'
     rest = _model(cfg, _N, state=_savez_round_trip(state),
                   **({} if own_clock else dict(to=state['time'])))
@@ -167,6 +168,8 @@ def test_start_state_validation():
     assert 'mode A' in _bad(dict(cfg, mode='A'), initial_ice_thickness=ice)
     assert 'noise_amplitude=0' in _bad(dict(cfg, noise_amplitude=100.0),
                                        initial_ice_thickness=ice)
+    # the state carries the 'adaptive' group checked below (B's default until 2026-12-12)
+    cfg = dict(cfg, inner_damping='adaptive')
     m = siim2d(cfg)
     with pytest.raises(RuntimeError, match='run'):
         m.restart_state()
@@ -176,7 +179,8 @@ def test_start_state_validation():
     assert 'both' in _bad(cfg, state=state, initial_ice_thickness=ice)
     assert ('mode B run and cannot start a mode C run (mode C is mode B with '
             'carve_width=True)') in _bad(cfg, state=state, mode='C')
-    assert 'mode B run and cannot start a mode A run' in _bad(cfg, state=state, mode='A')
+    # gate: cfg asks for 'adaptive' (B's default until 2026-12-12), which mode A refuses first; drop it here
+    assert 'mode B run and cannot start a mode A run' in _bad(cfg, state=state, mode='A', inner_damping=None)
     assert 'grid' in _bad(dict(cfg, Lx=2e4), state=state)
     assert 'boundary_status' in _bad(dict(cfg, boundary_status=['fixed_value'] * 4),
                                      state=state)

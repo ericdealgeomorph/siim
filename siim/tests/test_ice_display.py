@@ -116,6 +116,8 @@ def _iced_model():
         # closure_flux='transect_min' the contrast lands at 1.99x (a 0.6 % miss),
         # so pin the closure this fixture was tuned for (branch closure-transect-flux).
         closure_flux='cell',
+        # ... and the damping it was tuned under (mode C's default until 2026-12-12)
+        inner_damping='adaptive',
     )
     m = siim2d(cfg)
     m.run()

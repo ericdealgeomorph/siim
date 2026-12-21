@@ -13,7 +13,9 @@ import numpy as np
 import numba
 
 from ..constants import (BL as _BL, FLOTATION_GATE as _FLOT_GATE,
-                         FLOTATION_RAMP as _FLOT_RAMP, S_FLOOR_BC as _S_FLOOR)
+                         FLOTATION_RAMP as _FLOT_RAMP,
+                         H_RELAX_BARE_H as _H_RELAX_BARE_H,
+                         S_FLOOR_BC as _S_FLOOR)
 from .solvers import _modeb_closure
 from .eroders import (_erode_modeb_sfr, _erode_modeb_dinf,
                       _erode_modeb_sfr_subtrees, _erode_modeb_dinf_levels,
@@ -918,7 +920,7 @@ def _glac_fast_solve_modeB_dinf(zb_flat, ice_flux, water_flux, H_flat,
 
 @numba.njit(cache=True)
 def _diag_walk(zb, Qg, H_out, law_code, p, dx, didx_l, didx_r, nx, cs=None, wx=None,
-               warm_H=False):
+               warm_H=False, relax_w=1.0):
     """Mode-B 1D joint walk (H + surface), law-agnostic skeleton.
 
     The 1D twin of the 2D mode-B skeletons. Walk both sides of the divide from
@@ -948,17 +950,39 @@ def _diag_walk(zb, Qg, H_out, law_code, p, dx, didx_l, didx_r, nx, cs=None, wx=N
 
     ``warm_H``: each closure starts from the node's incoming H (the previous
     step's, or pass 1's on pass 2) instead of its cold guess.
+
+    ``relax_w`` (default 1.0 = instantaneous walk, bit for bit): when
+    ``0 < relax_w < 1``, solves the Backward-Euler implicit thickness relaxation
+    ``H_new = (1 - w)*H_old + w*H_closure(Qg, S_new)`` with
+    ``w = dt / (dt + tau_H)`` via the exact algebraic rescaling
+    ``a_eff = (zb + hc*(1 - w)*H_old - zr) / w``, ``L_eff = L / w`` so the same
+    ``_modeb_closure`` solves ``H_c = (H_new - (1 - w)*H_old) / w`` in one call.
+    Where ``Qg <= 0`` ice melts continuously as ``(1 - w)*H_old`` (snapped to 0
+    below ``constants.H_RELAX_BARE_H``). Preserves the exact mode-B steady state
+    while stabilizing overdeepened toes and suppressing bare-ramp dome-latching.
     """
     Ko, Co, ce, n, nu, m, mu, cg, alpha_g, lambda_p, lambda_c, tau_c, clamp, rho_g_g, hc_over_H, D_H = p
+    relaxed = 0.0 < relax_w < 1.0
+    omw = 1.0 - relax_w
+    inv_w = 1.0 / relax_w if relaxed else 1.0
+    H_old = H_out.copy() if relaxed else H_out
     # left side: outlet at i=0; walk i=1..didx_l, receiver is i-1.
     if didx_l >= 0:
         icy = Qg[0] > 0.0
         if not icy:
-            H_out[0] = 0.0
+            if relaxed:
+                h = omw * H_old[0]
+                H_out[0] = 0.0 if h < _H_RELAX_BARE_H else h
+            else:
+                H_out[0] = 0.0
         for _pass in range(2 if icy else 1):
             for i in range(1, didx_l + 1):
                 if Qg[i] <= 0.0:
-                    H_out[i] = 0.0
+                    if relaxed:
+                        h = omw * H_old[i]
+                        H_out[i] = 0.0 if h < _H_RELAX_BARE_H else h
+                    else:
+                        H_out[i] = 0.0
                     continue
                 zs_r = zb[i - 1] + hc_over_H * H_out[i - 1]
                 zr, L, rise = zs_r, dx, 0.0
@@ -969,27 +993,50 @@ def _diag_walk(zb, Qg, H_out, law_code, p, dx, didx_l, didx_r, nx, cs=None, wx=N
                         zr += wx[i] * rise
                     L = dx / cs[i]
                 H0 = H_out[i] if warm_H else np.nan
-                H_out[i] = _modeb_closure(law_code, False, zb[i] - zr, Qg[i], L,
-                                          hc_over_H, cg, lambda_p, lambda_c,
-                                          tau_c, rho_g_g, clamp, H0=H0)
-                # its fallback: a corrected slope no steeper than the bare rise
-                # takes the uncorrected step (without an extension it would be
-                # a non-positive slope, which the mode-B closure never yields)
-                if rise > 0.0 and cs[i] * (zb[i] + hc_over_H * H_out[i] - zr) <= rise:
-                    H_out[i] = _modeb_closure(law_code, False, zb[i] - zs_r, Qg[i], dx,
+                if relaxed:
+                    h_base = omw * H_old[i]
+                    a_eff = (zb[i] + hc_over_H * h_base - zr) * inv_w
+                    Hc = _modeb_closure(law_code, False, a_eff, Qg[i], L * inv_w,
+                                        hc_over_H, cg, lambda_p, lambda_c,
+                                        tau_c, rho_g_g, clamp, H0=H0)
+                    H_new = h_base + relax_w * Hc
+                    if rise > 0.0 and cs[i] * (zb[i] + hc_over_H * H_new - zr) <= rise:
+                        a_eff0 = (zb[i] + hc_over_H * h_base - zs_r) * inv_w
+                        Hc = _modeb_closure(law_code, False, a_eff0, Qg[i], dx * inv_w,
+                                            hc_over_H, cg, lambda_p, lambda_c,
+                                            tau_c, rho_g_g, clamp, H0=H0)
+                        H_new = h_base + relax_w * Hc
+                    H_out[i] = H_new
+                else:
+                    H_out[i] = _modeb_closure(law_code, False, zb[i] - zr, Qg[i], L,
                                               hc_over_H, cg, lambda_p, lambda_c,
                                               tau_c, rho_g_g, clamp, H0=H0)
+                    # its fallback: a corrected slope no steeper than the bare rise
+                    # takes the uncorrected step (without an extension it would be
+                    # a non-positive slope, which the mode-B closure never yields)
+                    if rise > 0.0 and cs[i] * (zb[i] + hc_over_H * H_out[i] - zr) <= rise:
+                        H_out[i] = _modeb_closure(law_code, False, zb[i] - zs_r, Qg[i], dx,
+                                                  hc_over_H, cg, lambda_p, lambda_c,
+                                                  tau_c, rho_g_g, clamp, H0=H0)
             if icy:
                 H_out[0] = H_out[1]                  # zero-gradient thickness
     # right side: outlet at i=nx-1; walk i=nx-2..didx_r, receiver is i+1
     if didx_r < nx:
         icy = Qg[nx - 1] > 0.0
         if not icy:
-            H_out[nx - 1] = 0.0
+            if relaxed:
+                h = omw * H_old[nx - 1]
+                H_out[nx - 1] = 0.0 if h < _H_RELAX_BARE_H else h
+            else:
+                H_out[nx - 1] = 0.0
         for _pass in range(2 if icy else 1):
             for i in range(nx - 2, didx_r - 1, -1):
                 if Qg[i] <= 0.0:
-                    H_out[i] = 0.0
+                    if relaxed:
+                        h = omw * H_old[i]
+                        H_out[i] = 0.0 if h < _H_RELAX_BARE_H else h
+                    else:
+                        H_out[i] = 0.0
                     continue
                 zs_r = zb[i + 1] + hc_over_H * H_out[i + 1]
                 zr, L, rise = zs_r, dx, 0.0
@@ -1000,12 +1047,27 @@ def _diag_walk(zb, Qg, H_out, law_code, p, dx, didx_l, didx_r, nx, cs=None, wx=N
                         zr += wx[i] * rise
                     L = dx / cs[i]
                 H0 = H_out[i] if warm_H else np.nan
-                H_out[i] = _modeb_closure(law_code, False, zb[i] - zr, Qg[i], L,
-                                          hc_over_H, cg, lambda_p, lambda_c,
-                                          tau_c, rho_g_g, clamp, H0=H0)
-                if rise > 0.0 and cs[i] * (zb[i] + hc_over_H * H_out[i] - zr) <= rise:
-                    H_out[i] = _modeb_closure(law_code, False, zb[i] - zs_r, Qg[i], dx,
+                if relaxed:
+                    h_base = omw * H_old[i]
+                    a_eff = (zb[i] + hc_over_H * h_base - zr) * inv_w
+                    Hc = _modeb_closure(law_code, False, a_eff, Qg[i], L * inv_w,
+                                        hc_over_H, cg, lambda_p, lambda_c,
+                                        tau_c, rho_g_g, clamp, H0=H0)
+                    H_new = h_base + relax_w * Hc
+                    if rise > 0.0 and cs[i] * (zb[i] + hc_over_H * H_new - zr) <= rise:
+                        a_eff0 = (zb[i] + hc_over_H * h_base - zs_r) * inv_w
+                        Hc = _modeb_closure(law_code, False, a_eff0, Qg[i], dx * inv_w,
+                                            hc_over_H, cg, lambda_p, lambda_c,
+                                            tau_c, rho_g_g, clamp, H0=H0)
+                        H_new = h_base + relax_w * Hc
+                    H_out[i] = H_new
+                else:
+                    H_out[i] = _modeb_closure(law_code, False, zb[i] - zr, Qg[i], L,
                                               hc_over_H, cg, lambda_p, lambda_c,
                                               tau_c, rho_g_g, clamp, H0=H0)
+                    if rise > 0.0 and cs[i] * (zb[i] + hc_over_H * H_out[i] - zr) <= rise:
+                        H_out[i] = _modeb_closure(law_code, False, zb[i] - zs_r, Qg[i], dx,
+                                                  hc_over_H, cg, lambda_p, lambda_c,
+                                                  tau_c, rho_g_g, clamp, H0=H0)
             if icy:
                 H_out[nx - 1] = H_out[nx - 2]        # zero-gradient thickness

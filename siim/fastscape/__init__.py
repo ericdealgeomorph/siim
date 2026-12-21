@@ -83,10 +83,10 @@ def _refuse_sheet_knobs(inner_passes, inner_relax, routing_filter_factor):
             "chain within a step; the xsimlab adapter routes once per step "
             f"through the process graph). Got inner_passes={inner_passes!r}, "
             f"inner_relax={inner_relax!r}; use driver='inhouse'. (siim2d "
-            f"damps modes B, C and D with inner_damping="
-            f"{_constants.MODE_BCD_INNER_DAMPING!r} by default; pass "
-            f"inner_passes={_constants.INNER_PASSES}, "
-            f"inner_relax={_constants.INNER_RELAX} for the model this adapter "
+            f"damps mode D with inner_damping="
+            f"{_constants.MODE_D_INNER_DAMPING!r} by default; modes B and C "
+            f"run undamped, inner_passes={_constants.INNER_PASSES}, "
+            f"inner_relax={_constants.INNER_RELAX}, the model this adapter "
             "runs.)")
     if _check_routing_filter_config(routing_filter_factor) != \
             _constants.ROUTING_FILTER_FACTOR:
@@ -151,10 +151,10 @@ def glacial_processes(*, mode='B', carve=None, routing='single',
     with ``carve=True``) resolves ``trunk_surface`` to the mode-C standard
     (off since 0.11.0) exactly as :class:`siim.siim2d.siim` does
     (:func:`siim.constants.mode_c_standard`), so ``glacial_model(mode='C')``
-    equals siim2d mode C run with ``inner_passes=1, inner_relax=1.0`` (undamped).
-    siim2d's default damping (``inner_damping='adaptive'``) and its
-    ``'omega'`` passes need a commit this facade cannot run (one routing pass
-    per model step).
+    equals siim2d's default (undamped) mode C. Damped runs (an adaptive
+    ``inner_damping``, as mode D defaults to, ``inner_relax < 1`` or
+    ``inner_passes > 1``) need a commit this facade cannot run (one routing
+    pass per model step).
 
     Parameters
     ----------

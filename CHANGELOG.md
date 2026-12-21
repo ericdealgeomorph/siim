@@ -3,7 +3,42 @@
 Short release notes. Public behavior and configuration are documented in the
 guides and API reference under `docs/`.
 
-## 0.11.1 — December 2026 (current)
+## 0.12.0 — December 2026 (current)
+
+### Behavioural changes
+
+- **2D modes B and C run undamped by default** (`inner_damping='omega'`,
+  `inner_passes=1`, `inner_relax=1.0`), as the model paper's figures and the
+  xsimlab adapter run them; mode D keeps the adaptive damping. Every plain B or
+  C run changes. To get the previous behaviour, pass `inner_damping='adaptive'`; to get
+  the earlier ω ½ smoother, pass `inner_relax=0.5, inner_passes=2`.
+  `inner_damping='omega'` alone no longer implies those dials in B and C.
+  A B or C model saved with the old default re-resolves to the new one on
+  `load()`, as other defaults do; pass `inner_damping='adaptive'` to re-run it as
+  it ran. In `siim.constants`, `MODE_BCD_INNER_DAMPING` is renamed
+  `MODE_D_INNER_DAMPING`, and `MODE_BC_INNER_RELAX` and `MODE_BC_INNER_PASSES`
+  are removed.
+- **1D mode B: the terminus correction's last cell now applies only on a bed
+  above the bare reach below it (`toe_bed_gate`, on).** On an overdeepened or
+  flat bed that cell takes the uncorrected step, which stops the toe from
+  amplifying, so marginal overdeepened mode-B runs settle instead of cycling.
+  Mode-B runs whose toe sits on such a bed change; mode A, 2D, and runs with
+  `toe_bed_gate=False` are unchanged.
+
+### Features
+
+- **1D: scale-dependent glacial erosion and sliding.** `xi` adds a discharge
+  scale exponent to glacial erosion, and `sliding_law='scale-coulomb'` (with
+  `Lambda_c`) a scale-dependent Coulomb sliding law. Both are off by default.
+  The analytical steady state takes `xi` too; for `'scale-coulomb'` it is, for
+  now, the Coulomb law's, whose basal stress sits at the yield stress. In mode
+  B with `xi > 0` the run warns that `toe_bed_gate` can hold the steady state
+  off mode A's; `toe_bed_gate=False` matches it. Under `'scale-coulomb'` with
+  `xi` at most 1/6 the run turns the terminus correction off, with a warning.
+- **1D mode B: `H_relax_tau`, an implicit ice-thickness relaxation** that damps
+  terminus cycling and keeps the steady state. Off by default.
+
+## 0.11.1 — December 2026
 
 ### Features
 

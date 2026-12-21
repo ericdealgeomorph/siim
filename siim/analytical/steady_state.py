@@ -29,7 +29,7 @@ from .._palette import COLORS
 from ..constants import (AC, ALPHA_G, BETA, BOUNDARY_CONDITIONS_1D, CE, D_HACK,
                          DEFAULT_SLIDING_LAW, SLIDING_LAWS,
                          GRAVITY, K_ACCUM, KH, KO, KT, LAMBDA_C,
-                         LAMBDA_P, N_FLUVIAL, NU, P, RHO_ICE, SIGMA, TAU_C, U,
+                         LAMBDA_P, N_FLUVIAL, NU, P, RHO_ICE, SIGMA, TAU_C, U, XI,
                          XO, ZELA, Co_power, cg_prefactor, check_range,
                          derive_coulomb, derive_power)
 from .core import (Solution, closure_slope, find_closure_roots,
@@ -112,6 +112,7 @@ class analytical_steady_state_solution:
             "k": K_ACCUM,         # accumulation-profile shape exponent (paper's p)
             "sliding_law": DEFAULT_SLIDING_LAW,
             "ce": CE,
+            "xi": XI,
             "tau_c": TAU_C,
             # channel-floor datum of the reported bed, zb = z - hc_over_H*H
             # (None: constants.HC_OVER_H); the solve itself is in (z, H)
@@ -230,6 +231,17 @@ class analytical_steady_state_solution:
             if self.sliding_law != 'coulomb':
                 self.Co = Co_power(self.ce, self.cg, self.lambda_p,
                                    self.alpha_g, self.mu)
+        # Erosion-law scale exponent xi (power/coulomb): Eg = ce (kt ub
+        # (Qg/Q_XI_REF)^-xi)^ell multiplies U = Co Q^mu S^nu by
+        # (Q/Q_XI_REF)^(-xi*ell), so mu falls by xi*ell and Co gains
+        # Q_XI_REF^(xi*ell). mu above is the sliding law's (siim1d forwards it
+        # unshifted; an explicit mu is shifted too). 0 <= xi < 1 keeps nu + mu > 0.
+        check_range('xi', params.xi, 0.0, inclusive=True, hi=1.0)
+        self.xi = float(params.xi)
+        if self.xi != 0.0:
+            self.mu -= self.xi * self.ell
+            self.phi = self.mu / self.nu
+            self.Co *= _constants.Q_XI_REF ** (self.xi * self.ell)
 
         # Hack-substituted concavity exponents
         self.p = self.d * self.phi              # paper d*phi (NOT the accumulation k)

@@ -165,45 +165,45 @@ def test_siim2d_mode_C_equals_bare_default_bit_for_bit():
 def test_mode_C_standard_defaults_resolve(both_drivers):
     """Mode C (mode B + carve — including the bare 2D default) resolves the
     mode-C standard: trunk_surface OFF (since 2026-11-20), widening_rate 15 (3 until 2026-12-01),
-    and the mode-B/C damping (the adaptive preset)."""
+    and the mode-B/C damping (undamped since 2026-12-12)."""
     if both_drivers == 'xsimlab':
-        pytest.skip('construction-time defaults; the xsimlab arm patches the B/C damping to the adapter\'s')
+        pytest.skip('construction-time defaults; the xsimlab arm only changes the driver')
     for cfg in ({**_SMALL_2D, 'mode': 'C'}, _SMALL_2D):   # explicit C and bare default
         m = siim2d(cfg)
         assert m.mode == 'B' and m.carve_width is True
         assert m.trunk_surface is False   # gate: the mode-C standard turned it off (Eric, 2026-11-20)
         # gate: the B/C default damping moved from routing_relax 0.5 (removed) to the
         # adaptive_capped preset (decisions/2026-11-04-bc-damping-omega-passes.md, private),
-        # then to the adaptive preset (Eric, 2026-11-05)
-        assert (m.inner_damping, m.inner_passes) == ('adaptive', 1)
-        assert m.inner_relax == pytest.approx(0.2)
+        # then to the adaptive preset (Eric, 2026-11-05), then undamped (Eric, 2026-12-12)
+        assert (m.inner_damping, m.inner_passes) == ('omega', 1)
+        assert m.inner_relax == pytest.approx(1.0)
         assert m.widening_rate == 15.0   # gate: the mode-C default widening rate 3 -> 15 (Eric, 2026-12-01, the c7 V valley)
 
 
 @pytest.mark.pin
 @pytest.mark.parametrize('kw, want', [
-    (dict(mode='B'), ('adaptive', 1, 0.2)),
-    (dict(mode='C'), ('adaptive', 1, 0.2)),
-    (dict(mode='B', inner_passes=3), ('adaptive', 3, 0.2)),           # passes compose
+    (dict(mode='B'), ('omega', 1, 1.0)),                             # undamped
+    (dict(mode='C'), ('omega', 1, 1.0)),
+    (dict(mode='B', inner_passes=3), ('omega', 3, 1.0)),
+    (dict(mode='B', inner_damping='adaptive'), ('adaptive', 1, 0.2)),  # the floor rides in inner_relax
     (dict(mode='C', inner_damping='adaptive_capped'), ('adaptive_capped', 1, 1 / 3)),
-    (dict(mode='C', inner_damping='omega'), ('omega', 2, 0.5)),       # the omega dials
-    (dict(mode='C', inner_relax=0.25), ('omega', 2, 0.25)),           # inner_relax picks omega
-    (dict(mode='B', inner_relax=1.0, inner_passes=1), ('omega', 1, 1.0)),   # undamped
-    (dict(mode='C', inner_relax=1.0, inner_passes=1), ('omega', 1, 1.0)),
+    (dict(mode='C', inner_damping='omega'), ('omega', 1, 1.0)),
+    (dict(mode='C', inner_relax=0.25), ('omega', 1, 0.25)),           # inner_relax picks omega
+    (dict(mode='B', inner_relax=1.0, inner_passes=1), ('omega', 1, 1.0)),
+    (dict(mode='C', inner_relax=0.5, inner_passes=2), ('omega', 2, 0.5)),   # the old B/C smoother
     (dict(mode='A'), ('omega', 1, 1.0)),
-], ids=['B', 'C', 'B-passes', 'C-capped', 'C-omega', 'C-relax', 'B-undamped', 'C-undamped', 'A'])
+], ids=['B', 'C', 'B-passes', 'B-adaptive', 'C-capped', 'C-omega', 'C-relax', 'B-undamped', 'C-omega-half', 'A'])
 def test_mode_BC_damping_defaults_resolve(kw, want, both_drivers):
-    """Modes B and C default to MODE_BCD_INNER_DAMPING, whose floor rides in
-    inner_relax; an explicit inner_relax picks 'omega', which fills each
-    unset dial with (MODE_BC_INNER_PASSES, MODE_BC_INNER_RELAX), so an
-    explicit (1, 1.0) is the undamped model. Mode A keeps the plain defaults
-    (mode D's own: test_mode_d)."""
+    """Modes B and C default to the undamped 'omega' at the plain dials
+    (INNER_PASSES, INNER_RELAX), as mode A does; an adaptive preset carries its
+    floor in inner_relax, and an explicit inner_relax picks 'omega' (mode D's
+    own: test_mode_d)."""
     if both_drivers == 'xsimlab':
-        pytest.skip('construction-time defaults; the xsimlab arm patches the B/C damping to the adapter\'s')
+        pytest.skip('construction-time defaults; the xsimlab arm only changes the driver')
     m = siim2d({**_SMALL_2D, **kw})
-    # gate: the default became the adaptive_capped preset (Eric, 2026-11-04), then the
-    # adaptive one (Eric, 2026-11-05), so the pin reads it too; the explicit-preset case
-    # now asks for the capped one
+    # gate: the B/C default was adaptive_capped (Eric, 2026-11-04), then adaptive
+    # (2026-11-05), and is undamped since 2026-12-12 (Eric: the paper's B and C run
+    # undamped), so the pin reads it; the 'omega' preset no longer fills B/C dials
     assert (m.inner_damping, m.inner_passes) == want[:2]
     assert m.inner_relax == pytest.approx(want[2])
 

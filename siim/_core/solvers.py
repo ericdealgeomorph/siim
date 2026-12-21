@@ -29,6 +29,7 @@ from ..constants import RHO_ICE_G, WARM_LIFT, cg_prefactor
 LAW_EFFEXP = 0
 LAW_POWER = 1
 LAW_COULOMB = 2
+LAW_SCALE_COULOMB = 3   # 1D only (siim1d)
 
 
 @numba.njit(cache=True)
@@ -756,6 +757,110 @@ def _modeb_closure_coulomb(from_slope, x, qi, L, hc_over_H, cg, lambda_c, tau_c,
         H0=hc_over_H * H0) / hc_over_H
 
 
+# --- Scale-dependent Coulomb law (1D, the scale_coulomb draft) ---------------
+# u_b = u_d * (rho g H/(Lambda_c tau))^(3/2) / (1 - y),  y = (tau/tau_c)^3, and
+# with tau = rho g H S the sliding/deformation ratio is phi = r/(1 - y),
+# r = (Lambda_c S)^(-3/2): sliding equals deformation where the ice is Lambda_c
+# shear depths thick. Mass conservation, W = alpha_g H:
+#   Q = cg S^3 H^6 (1 + phi),   kt u_b = (cg/alpha_g) S^3 H^4 phi.
+
+@numba.njit(cache=True)
+def _scale_coulomb_terms(H, S, Lambda_c, lam_tau, clamp):
+    """(phi, w, a_y) at (H, S): phi = u_b/u_d, w = phi/(1 + phi) (the sliding
+    fraction) and a_y = 3y/(1 - y) = dln(1/(1 - y))/dln(tau), y clamped at
+    1 - clamp like the regularized-Coulomb closures."""
+    y = min((H * S / lam_tau) ** 3, 1.0 - clamp)
+    phi = (Lambda_c * S) ** -1.5 / (1.0 - y)
+    return phi, phi / (1.0 + phi), 3.0 * y / (1.0 - y)
+
+
+@numba.njit(cache=True)
+def _solve_H_scale_coulomb(qi, a, L, hc, cg, Lambda_c, lam_tau, clamp,
+                           tol=1e-13, max_iter=100):
+    """H from Q = cg S^3 H^6 (1 + phi(H, S)) with the slope S = (hc*H + a)/L:
+    the mode-B joint form (a = zb - zs_receiver, L the cell length, hc the
+    centerline-to-mean ratio), or the fixed-slope form with hc = 0, a = S,
+    L = 1. ln Q(H) rises with ln H at rate >= 4.5 on (H_lo, H_hi), H_lo where
+    S = 0 and H_hi where y = 1 - clamp, so the root is unique; a bracketed
+    Newton in ln H finds it. Past H_hi (a flux the clamped pole cannot carry)
+    returns H_hi, as the Coulomb closures stop at their bracket."""
+    if qi <= 0.0:
+        return 0.0
+    c0 = lam_tau * (1.0 - clamp) ** (1.0 / 3.0)     # H*S at the clamp
+    if hc > 0.0:
+        lo = max(0.0, -a / hc)
+        hi = (-a + math.sqrt(a * a + 4.0 * hc * c0 * L)) / (2.0 * hc)
+    else:
+        if a <= 0.0:
+            return 0.0
+        lo, hi = 0.0, c0 * L / a
+    lnQ = math.log(qi / cg)
+    H = 0.5 * (lo + hi)
+    if hc == 0.0:     # fixed slope: start from the closed form at y = 0
+        H0 = (qi / (cg * a ** 3 * (1.0 + (Lambda_c * a) ** -1.5))) ** (1.0 / 6.0)
+        if lo < H0 < hi:
+            H = H0
+    for _ in range(max_iter):
+        S = (hc * H + a) / L
+        phi, w, a_y = _scale_coulomb_terms(H, S, Lambda_c, lam_tau, clamp)
+        g = 3.0 * math.log(S) + 6.0 * math.log(H) + math.log1p(phi) - lnQ
+        if g > 0.0:
+            hi = H
+        else:
+            lo = H
+        sH = hc * H / (hc * H + a)                   # dln S / dln H
+        dg = 6.0 + w * a_y + sH * (3.0 + w * (a_y - 1.5))
+        H_new = H * math.exp(-g / dg)
+        if not (lo < H_new < hi):
+            H_new = 0.5 * (lo + hi)
+        if abs(H_new - H) <= tol * H:
+            return H_new
+        H = H_new
+    return H
+
+
+@numba.njit(cache=True)
+def _scale_coulomb_ktub(H, S, cg_over_ag, Lambda_c, lam_tau, clamp):
+    """kt u_b = (cg/alpha_g) S^3 H^4 phi [m/yr]."""
+    phi = _scale_coulomb_terms(H, S, Lambda_c, lam_tau, clamp)[0]
+    return cg_over_ag * S * S * S * H ** 4 * phi
+
+
+@numba.njit(cache=True)
+def _solver_glacial_scale_coulomb(zio, zr, Qg, A_pre, ell, dx_i, cg, Lambda_c,
+                                  lam_tau, clamp, epsilon=1e-8, max_iter=100):
+    """Backward-Euler erosion step of the scale-dependent Coulomb law (siim1d's
+    _scale_coulomb_erode): the root of F = z - zio + A_pre (S^3 H^4 phi)^ell on
+    [zr, zio], S = (z - zr)/dx_i, H re-solved from (Qg, S) in every residual,
+    and the total derivative from the closure at fixed Q::
+
+        h' = dln H/dln S = -(3 + w(a_y - 3/2)) / (6 + w a_y)
+        dln E/dln S = ell (3 + 4h' + a_y - 3/2 + a_y h')
+
+    dln E/dln S can be negative (thin, deformation-dominated ice on a steep
+    slope slides less), so F' may fall below 1 and the residual no longer
+    bounds the error: the stopping residual is scaled by min(1, F'), and the
+    bracket alone decides where F' <= 0."""
+    if zio <= zr:
+        return zio
+    tol = epsilon * (1.0 + abs(zio))
+    lo, hi, zik = zr, zio, zio
+    for _ in range(max_iter):
+        S = (zik - zr) / dx_i
+        H = _solve_H_scale_coulomb(Qg, S, 1.0, 0.0, cg, Lambda_c, lam_tau, clamp)
+        phi, w, a_y = _scale_coulomb_terms(H, S, Lambda_c, lam_tau, clamp)
+        dtE = A_pre * (S * S * S * H ** 4 * phi) ** ell
+        hp = -(3.0 + w * (a_y - 1.5)) / (6.0 + w * a_y)
+        D = ell * (1.5 + 4.0 * hp + a_y * (1.0 + hp))
+        F = zik - zio + dtE
+        dF = 1.0 + dtE * D / (zik - zr)
+        tol_i = tol * min(1.0, dF) if dF > 0.0 else tol * 1e-6
+        zik, lo, hi, done = _bracketed_newton_step(zik, F, dF, lo, hi, tol_i)
+        if done:
+            return zik
+    return zik
+
+
 @numba.njit(cache=True)
 def _modeb_closure(law_code, from_slope, x, qi, L, hc_over_H,
                    cg, lambda_p, lambda_c, tau_c, rho_g_g, clamp, H0=np.nan):
@@ -773,6 +878,13 @@ def _modeb_closure(law_code, from_slope, x, qi, L, hc_over_H,
         return _modeb_closure_effexp(from_slope, x, qi, L, hc_over_H, cg, lambda_p)
     elif law_code == LAW_POWER:
         return _modeb_closure_power(from_slope, x, qi, L, hc_over_H, cg, lambda_p, H0=H0)
+    elif law_code == LAW_SCALE_COULOMB:
+        # lazy: lambda_c carries Lambda_c for this 1D-only law, so GlacialParams and
+        # the 2D call sites stay unchanged; give it its own field if 2D takes the law.
+        # from_slope: x is the slope (hc = 0, a = S, L = 1); else x = a, cell length L.
+        return _solve_H_scale_coulomb(qi, x, 1.0 if from_slope else L,
+                                      0.0 if from_slope else hc_over_H, cg, lambda_c,
+                                      tau_c / rho_g_g, clamp)
     else:
         return _modeb_closure_coulomb(from_slope, x, qi, L, hc_over_H,
                                       cg, lambda_c, tau_c, rho_g_g, clamp, H0=H0)

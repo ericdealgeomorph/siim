@@ -30,12 +30,17 @@ HC_OVER_H = 1.5
 KH = 5.0          # Hack coefficient (catchment area A = kh * x^d)
 BETA = 1e-2       # mass-balance gradient [yr^-1]
 LAMBDA_C = 1e3    # coulomb sliding length [m]
+LAMBDA_C_SCALE = 8.3  # slip scale of the scale-dependent Coulomb law [shear depths tau/(rho g)]; the
+                      # wide-channel calibration pairs it with tau_c = 135 kPa (scale_coulomb draft)
 TAU_C = 1e5       # coulomb yield stress [Pa]
 ALPHA_G = 5.0     # valley width-to-thickness ratio (W = alpha_g * H)
 AC = 2.5e-24      # Glen's flow-law coefficient A [Pa^-3 s^-1] (canonical ~2.4e-24
                   # at 0 C; 2.5e-24 preserves the package's historical cg, which
                   # previously absorbed the deformation factor 2 into Ac=5e-24)
 CE = 1e-5         # glacial erosion coefficient
+XI = 0.0          # scale exponent of the glacial erosion law,
+                  # Eg = ce (kt ub (Qg/Q_XI_REF)^-xi)^ell (power/coulomb; 0 = the standard law)
+Q_XI_REF = KT     # its reference ice flux, 1 m^3/s in Qg's m^3/yr, so ce keeps its units
 WIDTH_HACK_K = 0.2  # glacier-width Hack coefficient (W = width_hack_k * A^width_hack_p), every
                     # 2D mode (0.5 before 2026-11-19; decisions/2026-11-19-ablation-width-coefficient.md)
 WIDTH_HACK_P = 0.5  # glacier-width Hack exponent
@@ -96,6 +101,15 @@ S_FLOOR_BC = 1e-3
 # terminus is no longer pinned to its cell. False is the uncorrected toe step,
 # bit for bit. See siim1d.siim._toe_cells.
 TOE_SLOPE_CORRECTION = True
+# Mode-B toe bed gate (siim1d, on by default since 2026-12-12): in mode B the
+# last icy node takes the toe correction's last-node term only where its bed
+# sits above the extended bare reach below it; on an overdeepened or flat bed
+# it keeps the uncorrected step, which stops the toe amplifying (the fixed-bed
+# eigenvalue fell 1.66 -> 0.25, Coulomb ce=1e-6). Turn it off for scale-coulomb
+# at xi > 0, whose steady toe sits on an overdeepening: there the gate moves the
+# mode-B steady state 73-91 m in z off mode A. False = the ungated step, bit for
+# bit. See siim1d.siim._toe_cells.
+TOE_BED_GATE = True
 # The least zeta (the terminus's distance beyond the last icy node, in cells)
 # the last-node factor (1 - phi_t)/zeta takes: the terminus is placed no
 # nearer the node than this, so the factor stays finite (a tiny positive flux
@@ -191,9 +205,21 @@ WARM_LIFT = 1e-2
 # pass and reproduces the stock run bit for bit, faster. The run raises
 # ValueError if the bed rises above zELA. False = the stock step.
 FLUVIAL_ONLY = False
+# Mode-B 1D implicit ice-thickness relaxation timescale tau_H [yr]
+# (siim1d.siim, ``H_relax_tau``). None (default) = instantaneous joint walk,
+# bit for bit. A positive float or ``'auto'`` integrates
+# ``tau_H * dH/dt = H_closure(Q_g, S) - H`` implicitly inside ``_diag_walk``
+# (with continuous melt where Q_g = 0, snapped to 0 below H_RELAX_BARE_H),
+# preserving the exact mode-B steady state while stabilizing overdeepened toes
+# and suppressing bare-ramp dome-latching. ``'auto'`` sets
+# ``tau_H = max(H_RELAX_AUTO_FACTOR * hc_over_H * max(H), max(z) - zELA) / mean(|U|)``.
+H_RELAX_TAU = None
+H_RELAX_AUTO_FACTOR = 1.5
+H_RELAX_BARE_H = 1e-9
 COULOMB_CLAMP = 1e-12          # regularized-Coulomb H-solver: min relative gap from the pole
 DEFAULT_SLIDING_LAW = 'power'  # 'eff-exp', 'power', or 'coulomb' (every front-end default)
 SLIDING_LAWS = ('eff-exp', 'power', 'coulomb')   # the accepted sliding_law values
+SLIDING_LAWS_1D = SLIDING_LAWS + ('scale-coulomb',)  # siim1d also takes the scale-dependent Coulomb law
 BOUNDARY_CONDITIONS_1D = ('base_level', 'reflecting')   # 1D left_bc / right_bc
 # Numerics backend for the flexure + hillslope-diffusion operators (2D):
 # 'inhouse' = siim's scipy.fft plate solve (_core.flexure) + numba ADI diffuser
@@ -360,8 +386,8 @@ DEFAULT_MODE_2D = 'C'
 # be removed. Every mode now resolves it OFF; the sentinel and this constant
 # stay until the removal. siim2d and the fastscape facade (glacial_processes)
 # both resolve the sentinel with mode_c_standard() after mode normalization; an
-# explicit user value always wins. siim2d damps modes B, C and D with
-# MODE_BCD_INNER_DAMPING (below).
+# explicit user value always wins. siim2d damps mode D alone, with
+# MODE_D_INNER_DAMPING (below); modes B and C run undamped by default.
 MODE_C_TRUNK_SURFACE = False
 
 
@@ -379,7 +405,7 @@ def mode_c_standard(is_mode_c):
 # Mode D = mode C + the valley <-> sheet reading (REGIME_* below) choosing valley
 # or sheet rules per cell; decisions/2026-11-02-mode-d.md, 2026-11-03-mode-d-defaults.md
 # and 2026-11-13-channel-sheet-discharge-reading.md (private). siim2d writes these into every mode-D parameter the user did not
-# set; an explicit value wins. The damping is MODE_BCD_INNER_DAMPING (below),
+# set; an explicit value wins. The damping is MODE_D_INNER_DAMPING (below),
 # with MODE_D_INNER_RELAX the 'omega' preset's dial (whole-domain omega 1/3); the Hack footprint coefficient is WIDTH_HACK_K, as in every mode; the fabricated trunk V is off
 # (on, it roughly triples the planview flicker on sheet-dominated beds); the
 # routing filter acts on sheet cells only (its thickness fades with s); MFD
@@ -498,18 +524,15 @@ def widening_factor_from_rate(value):
 # of the previous iterate, giving the sheet a numerical memory of about
 # 1/(omega*n) landscape steps at n-fold cost — the sheet-regime smoother
 # measured in docs/dev/sheet_knob_tradeoffs.md. Defaults (1, 1.0) = a single
-# fresh evaluation, bit-for-bit. Modes B/C/D only (mode A has no closure path); the xsimlab adapter
-# routes once per step and refuses non-defaults.
+# fresh evaluation, bit-for-bit: the undamped model, modes A, B and C's default
+# (see MODE_D_INNER_DAMPING for B/C's damped past). Modes B/C/D only
+# (mode A has no closure path); the xsimlab adapter routes once per step and
+# refuses non-defaults. omega 1/2 over 2 passes is the measured B/C smoother
+# (decisions/2026-11-04-bc-damping-omega-passes.md, private): a step retains
+# (1 - omega)**passes = 1/4 of the old iterate, the twitch falls 3-8x on the
+# standard fixtures at 1.4-1.8x the cost.
 INNER_PASSES = 1
 INNER_RELAX = 1.0
-# The 'omega' preset's mode-B/C dials (decisions/2026-11-04-bc-damping-omega-passes.md,
-# private): omega 1/2 over 2 passes. Two passes are two steps
-# of the recurrence, so a step retains q = (1 - omega)**passes = 1/4 of the old
-# iterate and a steady ramp trails by q/(1 - q) = 1/3 step, against 2 steps for
-# one pass at omega 1/3; the twitch falls 3-8x on the standard fixtures at
-# 1.4-1.8x the cost. Resolution rule: siim2d.set_and_check_parameters.
-MODE_BC_INNER_RELAX = 0.5
-MODE_BC_INNER_PASSES = 2
 # Under omega < 1 a cell the kernel leaves bare (F = 0) only decays, by
 # 1 - omega per pass, and never reaches 0: every cell a glacier ever reached would
 # keep a vanishing film that the kernel's H > 0 tests (border base-level fill,
@@ -537,11 +560,14 @@ INNER_DAMPING_FLOORS = {'adaptive': 0.2, 'adaptive_capped': 1.0 / 3.0}
 INNER_DAMPINGS = (INNER_DAMPING,) + tuple(INNER_DAMPING_FLOORS)
 ADAPTIVE_SHRINK = 0.5
 ADAPTIVE_GROWTH = 1.25
-# The siim2d defaults of modes B, C and D: 'adaptive_capped' (Eric, 2026-11-04),
-# then 'adaptive' (Eric, 2026-11-05: dome central thickness within -2.6 to
-# +1.2 % of the references, where the capped floor ran up to +10.3 % with up
-# to 4.9 % tail oscillation; same cost; ED-166/167).
-MODE_BCD_INNER_DAMPING = 'adaptive'
+# The siim2d default of mode D: 'adaptive_capped' (Eric, 2026-11-04), then
+# 'adaptive' (Eric, 2026-11-05: dome central thickness within -2.6 to +1.2 % of
+# the references, where the capped floor ran up to +10.3 % with up to 4.9 %
+# tail oscillation; same cost; ED-166/167). Modes B and C shared it until
+# 2026-12-12 (omega 1/2 over 2 passes before 2026-11-05) and now default to the
+# undamped 'omega' at (INNER_PASSES, INNER_RELAX) (Eric: the paper's B and C
+# run undamped; decisions/2026-12-12-bc-undamped-default.md).
+MODE_D_INNER_DAMPING = 'adaptive'
 
 # --- Routing-surface spatial filter (mode B/C sheet knob, opt-in) -------------
 # routing_filter_factor = f replaces the surface the ROUTER GRAPH is built from

@@ -47,7 +47,7 @@ _os.environ.setdefault("NUMBA_THREADING_LAYER_PRIORITY", "tbb workqueue omp")
 if "numba" in _sys.modules:
     _sys.modules["numba"].config.reload_config()
 
-__version__ = "0.11.1"
+__version__ = "0.12.0"
 
 
 _LAZY = ("analytical_steady_state_solution", "GeneralProfile",

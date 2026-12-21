@@ -27,6 +27,11 @@ Each time step, at every node (1D) or cell (2D):
      with $u_o = \lambda_c\,\tfrac{2A_c}{5}\tau_c^3$: sliding grows without
      bound as the stress nears the yield stress $\tau_c$, so use it to keep the
      basal stress below $\tau_c$;
+   - `'scale-coulomb'` (1D only): $u_b = u_d\,(\Lambda_c S)^{-3/2}/\big(1 -
+     (\tau/\tau_c)^3\big)$, so well below yield sliding equals deformation
+     where the ice is $\Lambda_c$ (`Lambda_c`, default 8.3) shear depths
+     $\tau/(\rho_i g)$ thick, and sliding grows without bound near $\tau_c$
+     as under `'coulomb'`;
    - `'eff-exp'`: a single-power approximation of the power law,
      $H \propto \big(Q_g/(\lambda_p^{3/2} S^3)\big)^{2/9}$, under which glacial
      erosion is a pure power of discharge and slope, $E_g = C_o Q_g^{\mu}
@@ -35,7 +40,10 @@ Each time step, at every node (1D) or cell (2D):
      this form under both the power and eff-exp laws.
 5. **Erosion.** Where a node carries ice ($Q_g > 0$) it erodes by the glacial
    law $E_g = c_e\,u_b^{\ell}$; elsewhere by stream power,
-   $E_f = K_o Q_f^{m} S^{n}$. Both are solved implicitly in time.
+   $E_f = K_o Q_f^{m} S^{n}$. Both are solved implicitly in time. In 1D,
+   `xi` ($\xi$, default 0) makes glacial erosion depend on the glacier's size,
+   $E_g = c_e\,\big(u_b\,(Q_g/Q_r)^{-\xi}\big)^{\ell}$ with $Q_r$ = 1 m³/s,
+   under every law but `'eff-exp'`.
 6. **Bed.** Uplift raises and erosion lowers the bed, $\partial z_b/\partial t
    = U - E$. In 2D, hillslope diffusion (`D`) and, optionally, flexural
    isostasy (`flexure`) act on it too.
@@ -44,7 +52,8 @@ The flow-law coefficient $A_c$ (`Ac`, default 2.5e-24) is given in Pa⁻³ s⁻�
 siim converts it to years, so speeds are in m/yr. You set the glacial slope
 exponent `nu` ($\nu$, default 2), and siim derives the erosion exponent $\ell$
 from it for the chosen law:
-$\ell = 3\nu/5$ for the power and eff-exp laws, $\ell = \nu/2$ for Coulomb.
+$\ell = 3\nu/5$ for the power and eff-exp laws, $\ell = \nu/2$ for the Coulomb
+laws.
 {doc}`choosing_glacial_parameters` explains what $\beta$, $c_e$, $\lambda_p$
 and $\lambda_c$ do and what values to use.
 

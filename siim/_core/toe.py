@@ -10,7 +10,7 @@ import numba
 import numpy as np
 
 
-def thin_ice_phi(sliding_law, mu_over_nu):
+def thin_ice_phi(sliding_law, mu_over_nu, xi=0.0):
     """phi_t, the exponent of the singular toe surface S ~ s^-phi_t (s the
     distance from the terminus): the law's phi = (dlnE/dlnQ)/(dlnE/dlnS) in its
     thin-ice limit, the limit every terminus reaches (Q ~ s -> 0 takes H -> 0).
@@ -19,11 +19,19 @@ def thin_ice_phi(sliding_law, mu_over_nu):
     Q = cg*R*S^3*H^5 and E ~ R^(2*ell/5)*Q^(3*ell/5)*S^(6*ell/5), so 1/2
     (tau = rho*g*H*S tends to a constant at the toe, so R does too).
     Effective exponent ('eff-exp'): phi = mu/nu at any thickness, read from
-    ``mu_over_nu``."""
+    ``mu_over_nu``. The erosion-law scale exponent ``xi`` (1D power/Coulomb,
+    E carries (Q/Q_XI_REF)^(-xi*ell)) lowers the flux exponent by xi*ell over
+    the slope exponent 3*ell/2 (power) or 6*ell/5 (Coulomb), so phi_t by
+    2*xi/3 or 5*xi/6."""
     if sliding_law == 'power':
-        return 1.0 / 3.0
+        return 1.0 / 3.0 - 2.0 * xi / 3.0
     if sliding_law == 'coulomb':
-        return 0.5
+        return 0.5 - 5.0 * xi / 6.0
+    if sliding_law == 'scale-coulomb':
+        # thin toe ice on a gentle slope slides (u_b/u_d = (Lambda_c S)^(-3/2)
+        # large): Q ~ S^(3/2) H^6, kt u_b ~ Q^(2/3) S^(1/2), so E ~ Q^(ell (2/3 - xi))
+        # S^(ell/2) and phi_t = 4/3 - 2 xi (the draft's phi = 2/9 at xi = 5/9)
+        return 4.0 / 3.0 - 2.0 * xi
     return mu_over_nu
 
 

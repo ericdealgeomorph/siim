@@ -221,7 +221,8 @@ class _Oracle:
 # (a) Defaults: the explicit defaults are the unparameterised model, and the
 #     unparameterised model is still the PRE-CHANGE model.
 # ---------------------------------------------------------------------------
-_BC = dict(inner_damping=_constants.MODE_BCD_INNER_DAMPING, inner_passes=_constants.INNER_PASSES)
+_BC = dict(inner_damping=_constants.INNER_DAMPING, inner_passes=_constants.INNER_PASSES,
+           inner_relax=_constants.INNER_RELAX)   # gate: B/C undamped by default since 2026-12-12 (Eric)
 
 
 @pytest.mark.pin
@@ -280,7 +281,7 @@ def test_prechange_fingerprints():
         kwargs = {k: (np.asarray(v['__ndarray__'])
                       if isinstance(v, dict) and '__ndarray__' in v else v)
                   for k, v in case['kwargs'].items()}
-        # the captures ran one fresh pass (B/C damp by default since 2026-11-04);
+        # the captures ran one fresh pass;
         # (1, 1.0) restores the mode-B model of its day
         kwargs = {'inner_passes': _constants.INNER_PASSES, 'inner_relax': _constants.INNER_RELAX, **kwargs}
         m = siim2d(kwargs)
@@ -560,9 +561,10 @@ def test_default_damping_no_runaway(trunk_surface, _warm_harsh):
         m.run()
         return m
 
-    on, off = run(), run(inner_passes=1, inner_relax=1.0)
-    # gate: the default damping became the adaptive_capped preset (Eric, 2026-11-04), then adaptive (2026-11-05)
-    assert on.inner_damping == _constants.MODE_BCD_INNER_DAMPING
+    on, off = run(inner_damping='adaptive'), run()
+    # gate: the B/C default was adaptive (2026-11-05) and is undamped since 2026-12-12 (Eric), so the
+    # damped arm asks for the adaptive preset by name
+    assert on.inner_damping == 'adaptive' and off.inner_relax == 1.0 and off.inner_passes == 1
     assert on.zb_out.min() >= off.zb_out.min() - 1.0, \
         f"damped bed {on.zb_out.min():.0f} << undamped {off.zb_out.min():.0f}"
     assert on.H_out.max() <= 5.0 * off.H_out.max()
@@ -606,7 +608,7 @@ def test_adapter_refuses_non_defaults_directly(kw):
 
 
 @pytest.mark.adapter
-@pytest.mark.parametrize('kw', _NON_DEFAULT + [{}])   # {}: the adaptive default
+@pytest.mark.parametrize('kw', _NON_DEFAULT + [dict(inner_damping='adaptive')])   # gate: B/C undamped by default since 2026-12-12; the adaptive preset is asked for
 def test_adapter_refuses_non_defaults_through_the_model(kw):
     """Entry point 2: a configured ``siim2d(...).run(driver='xsimlab')``, whose
     ``_process_overrides`` would otherwise drop the settings silently."""

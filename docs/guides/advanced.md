@@ -77,16 +77,18 @@ flux; the default in modes B to D).
 ## Damping step-to-step flicker
 
 The ice thickness of a bed-memory run can flip back and forth between
-consecutive steps. Modes B, C and D damp that flicker by default
-(`inner_damping='adaptive'`): a cell whose update keeps reversing sign takes
-only part of each update, down to 20 %, so it lags at most 4 steps, while a cell
-that grows or retreats steadily is not damped. Other settings:
+consecutive steps. Mode D damps that flicker by default
+(`inner_damping='adaptive'`); modes B and C run undamped unless asked, and can
+take the same settings. Under `'adaptive'` a cell whose update keeps reversing
+sign takes only part of each update, down to 20 %, so it lags at most 4 steps,
+while a cell that grows or retreats steadily is not damped. Other settings:
 
 - `'adaptive_capped'` damps less (down to 1/3, at most 2 steps behind);
 - `'omega'` moves every cell by the fraction `inner_relax` (ω) of its update
-  after each of `inner_passes` evaluations per step: ω = 1/2 over 2 passes in
-  modes B and C, 1/3 over 1 pass in mode D, and `inner_relax=1.0,
-  inner_passes=1` for no damping. Setting `inner_relax` selects `'omega'`.
+  after each of `inner_passes` evaluations per step: 1/3 over 1 pass in mode
+  D, and `inner_relax=1.0, inner_passes=1` (no damping) in modes B and C.
+  ω = 1/2 over 2 passes is a good smoother for B and C. Setting `inner_relax`
+  selects `'omega'`.
 
 Under `'omega'` with ω < 1, a cell the ice leaves decays over several steps and
 is set bare once it is thinner than 1 m.
@@ -132,8 +134,19 @@ becomes singular. siim1d corrects the glacial slope there so the step across the
 toe is exact and the terminus is not pinned to its grid cell
 (`toe_slope_correction`, on by default); the divide and terminus then converge at
 first order in `dx`. The last-node part of the correction applies only to a
-glacier at least 5 nodes long. `toe_slope_correction_2d` is an experimental 2D
-version, off by default.
+glacier at least 5 nodes long. In mode B, `toe_bed_gate` (on by default) also
+skips it where the bed at that node sits no higher than the bare reach below
+it. On such an overdeepened or flat bed the node takes the uncorrected step,
+which keeps the toe from amplifying into a cycle. With `xi > 0` the steady toe
+sits on an overdeepening, where the gate can hold the mode-B steady state off
+mode A's; the run warns, and `toe_bed_gate=False` drops the gate. Under
+`'scale-coulomb'` with `xi` at most 1/6 the run turns the correction off, with
+a warning. `toe_slope_correction_2d` is an experimental 2D version, off by
+default.
+
+In mode B, `H_relax_tau` (off by default) relaxes the ice thickness toward its
+closure over a time τ_H, in years or `'auto'`, which damps terminus cycling and
+keeps the steady state.
 
 ## Other solver settings
 
@@ -152,7 +165,7 @@ version, off by default.
 
 `m.run(driver='xsimlab')` drives the 2D model through the optional fastscape
 adapter ({doc}`fastscape_processes`) and produces the same outputs. The adapter
-runs undamped, so modes B and C need `inner_relax=1.0, inner_passes=1` there.
+runs undamped, as modes B and C do by default.
 Mode D, the routing filter, the overtopping router, a per-side `bl`, an
 `(nt, ny, nx)` `zELA`, `state` and `initial_ice_thickness` work only on the
 in-house driver; `run(hooks=...)` works only on the xsimlab one.

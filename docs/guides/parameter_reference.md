@@ -70,10 +70,10 @@ analytical classes document their own arguments in {doc}`../api/analytical`.
 | `nu` | `2` | | Glacial slope exponent; the primary glacial exponent. |
 | `ell` | `None → from nu` | | Glacial erosion exponent ℓ. Given, it sets `nu` and `mu` (and wins over `nu`, with a warning). |
 | `mu` | `None → from the law` | | Flux-exponent override: changes the analytical reference and the `'eff-exp'` law; the power and Coulomb laws keep theirs and warn. |
-| `sliding_law` | `'power'` | | `'power'`, `'coulomb'` or `'eff-exp'` ({doc}`concepts`). |
+| `sliding_law` | `'power'` | | `'power'`, `'coulomb'` or `'eff-exp'` ({doc}`concepts`); 1D also `'scale-coulomb'` (below). |
 | `lambda_p` | `300` | m | Power and effective-exponent laws: the thickness at which sliding equals deformation. |
 | `lambda_c` | `None → 1000` | m | Regularized-Coulomb sliding length. |
-| `tau_c` | `1e5` | Pa | Coulomb yield stress. |
+| `tau_c` | `1e5` | Pa | Yield stress of the Coulomb laws. |
 | `coulomb_clamp` | `1e-12` | | Smallest relative gap the Coulomb solver keeps from its pole; between 0 and 1. |
 | `Ac` | `2.5e-24` | Pa⁻³ s⁻¹ | Glen flow-law coefficient. |
 | `alpha_g` | `5` | | Valley width over mean ice thickness, `W = alpha_g*H`. |
@@ -103,6 +103,11 @@ pairing of each sliding law with its analytical reference.
 | `cap_ice_accumulation` | `True` | | Cap accumulation at `P`. `False` is mainly for comparison with the uncapped analytical theory. |
 | `floating_termini` | `True` | | Mode B: ice reaching a closed basin floats. `False` lets a grounded toe carve its overdeepening. |
 | `toe_slope_correction` | `True` | | Exact glacial slope across the terminus ({ref}`toe-slope-1d`); `False` is the uncorrected step. |
+| `toe_bed_gate` | `True` | | Mode B: the terminus correction's last cell is applied only where the bed there sits above the bare reach below it, which stops an overdeepened toe from oscillating. `False` is the ungated step; use it with `xi > 0`, whose toe settles on an overdeepening (the run warns). |
+| `sliding_law='scale-coulomb'` | | | 1D only: Coulomb sliding whose rate depends on the glacier's size, set by `Lambda_c` and `tau_c` ({doc}`concepts`); its analytical reference is, for now, the Coulomb law's, and its terminus is covered in {ref}`toe-slope-1d`. |
+| `Lambda_c` | `8.3` | | `'scale-coulomb'`: slip scale, in shear depths `tau/(rho*g)`. |
+| `xi` | `0` | | Scale exponent of glacial erosion, `E = ce*(ub*(Qg/1 m³/s)**-xi)**ell`, in `[0, 1)`; not with `'eff-exp'`. |
+| `H_relax_tau` | `None` | yr | Mode B: relaxes the ice thickness toward its closure over this time (`'auto'` picks one), which damps terminus cycling without moving the steady state; `None` is the instantaneous ice. |
 
 With no `initial_topography`, the 1D profile is a parabola from 0 m at the
 outlet to 1000 m at the divide (one-sided) or at the centre (two-sided). Its
@@ -167,9 +172,9 @@ These are explained in {doc}`advanced`.
 
 | key | default | units | meaning |
 |---|---|---|---|
-| `inner_damping` | `None → 'adaptive'` (`'omega'` in mode A, or if `inner_relax` is set) | | `'adaptive'`, `'adaptive_capped'` or `'omega'`. The adaptive presets need modes B to D and the in-house driver. |
-| `inner_passes` | `2` in modes B, C under `'omega'`; else `1` | | Ice-map evaluations per step; above 1 needs modes B to D and the in-house driver. |
-| `inner_relax` | under `'omega'`: `0.5` in modes B, C; `1/3` in mode D; `1.0` in mode A | | `'omega'` update fraction ω in `(0, 1]`. Under an adaptive preset it reports the preset's floor (`0.2` for `'adaptive'`), and any other value raises. |
+| `inner_damping` | `None → 'omega'` (undamped) in modes A, B and C; `'adaptive'` in mode D (`'omega'` if `inner_relax` is set) | | `'adaptive'`, `'adaptive_capped'` or `'omega'`. The adaptive presets need modes B to D and the in-house driver. |
+| `inner_passes` | `1` | | Ice-map evaluations per step; above 1 needs modes B to D and the in-house driver. |
+| `inner_relax` | under `'omega'`: `1/3` in mode D; else `1.0` | | `'omega'` update fraction ω in `(0, 1]`. Under an adaptive preset it reports the preset's floor (`0.2` for `'adaptive'`), and any other value raises. |
 | `routing_filter_factor` | `0.0` (`2` in mode D) | | Routing-surface filter width f in ice thicknesses; ≥ 0. Above 0 needs modes B to D, the in-house driver, square cells and no `overtopping_router`. |
 | `overtopping_router` | `False` | | Route by bed or ice surface by how far the ice overtops its valley ({ref}`overtopping-router`). Needs modes B to D, the in-house driver and square cells; not with the routing filter or `trunk_surface`. |
 | `overtopping_sigma` | `None → max(1500, 4·dx)` | m | Low-pass length of the valley form and the overtopping ratio; its 4σ kernel must fit the grid. |

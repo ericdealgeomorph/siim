@@ -60,7 +60,7 @@ _COULOMB = dict(
     Lx=3e4, Ly=3e4, nx=31, ny=31, nt=9, nt_out=4, D=1e-3, seed=7,
     boundary_status=['fixed_value'] * 4, initial_max_elevation=1200,
     noise_amplitude=60, mode='C', flow_routing='single',
-    inner_passes=1, inner_relax=1.0,   # the undamped pass (B/C damp by default); _RELAX is the damped arm
+    inner_passes=1, inner_relax=1.0,   # the undamped pass, pinned (B/C's default); _RELAX is the damped arm
     save_closure_pair=True,            # the opt-in rows that make the speed exact
     progress_bar=False)
 
