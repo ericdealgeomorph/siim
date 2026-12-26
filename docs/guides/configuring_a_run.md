@@ -139,11 +139,21 @@ centreline incision rate.
 
 `bl` is the water line (m, default 0) that rivers grade to and nothing erodes:
 a scalar or a length-`nt` series, so a fall or rise in sea level can be driven
-the way `ela_sawtooth` drives the ELA. A step in `bl` sends a knickpoint
-upstream from the outlet. In 2D, `bl` can be a dict with one datum per outlet
+the way `ela_sawtooth` drives the ELA. In 2D, `bl` can be a dict with one datum per outlet
 edge, such as `{'left': 0, 'right': 400}` (unlisted edges stay at 0); every
 node then grades to the datum of the outlet its basin drains to, and a corner
 shared by two outlets takes the left or right edge's value.
+
+When `bl` falls, an ice-free outlet at or below the old water line drops with it
+and sends a knickpoint upstream; the coast is taken to be at the edge of the
+grid. When `bl` rises, the water floods the outlet, and rock below it comes
+back up at the outlet's uplift rate, no higher than `bl`. Outlets standing above
+`bl` are not at base level: they keep their elevation and do not follow a fall.
+One kind is the high edge of a DEM. The other is an outlet under
+through-flowing ice, which can rise: its bed goes up at `border_bed_uplift` (`U`
+unless set) wherever the ice erodes it more slowly, and it stays where it is
+when the ice leaves, even if `bl` fell meanwhile. Set `border_bed_uplift=0` to
+hold it.
 
 The rock at an outlet is ordinary bed that ice can carve below `bl`, into a
 fjord. Glacial erosion fades out as the ice column nears flotation: it is
@@ -153,8 +163,7 @@ multiplied by `clip((zs - bl)/(γ·hc), 0, 1)`, where `zs` is the ice surface,
 gate; keep γ ≤ 0.2). `flotation_gate=False`
 removes that bound and is for diagnostics only. There is no calving. Stored
 beds below `bl` are real, carved bed (bed memory); water is drawn by the plots
-but never written into the outputs. `border_bed_uplift` sets the uplift of the
-outlet rock separately from `U`.
+but never written into the outputs.
 
 In 2D, mode A holds its edges at their initial elevation and ignores `bl`. The
 analytical reference stays graded to 0, so a nonzero `bl` offsets it (siim
@@ -168,8 +177,13 @@ in 2D, or a pandas DataFrame or CSV file with columns `x`,
 `topography__elevation` (plus `y` in 2D) and optionally `time`, whose latest
 value is loaded. A DataFrame or CSV also sets the grid, overriding
 `nx`/`L` or `nx`/`ny`/`Lx`/`Ly`; its coordinates must be uniformly spaced, with
-no missing cells in 2D. The 1D loader sorts x ascending, whereas `m.x` runs
-from `L` to 0, so reverse a profile yourself if needed. In 2D the model still
+no missing cells in 2D, and NaN or nodata values are refused. In a 2D array,
+row 0 is the `bottom` edge and column 0 the `left`: a GeoTIFF is usually stored
+north side up, so flip it first (`dem[::-1]`) or its top and bottom boundaries swap.
+A table is placed
+by its coordinates, in any row order: in 1D the highest `x` lands at the left
+end, `x = L` (the outlet by default). An array is taken in the model's own
+order, along `m.x` from `L` down to 0 in 1D. In 2D the model still
 adds up to `noise_amplitude` (default 100 m) of random relief away from the
 outlets: set `noise_amplitude=0` to keep a DEM exactly, or an integer `seed` to
 reproduce the noise.

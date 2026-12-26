@@ -21,7 +21,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from siim._core.diffusion import _diffuse_H_2d
-from siim._core.eroders import _nonlinear_erode_2d, _linear_erode_2d
+from siim._core.eroders import _erode_modeb_sfr
 from siim._core.params import GlacialParams
 from siim._core.solvers import LAW_EFFEXP
 from siim._core.skeleton import _glac_fast_solve_modeB_sfr
@@ -33,19 +33,19 @@ def test_m13_effexp_no_erosion_under_ice_at_ce0():
     # Two-node chain: node 1 -> node 0 (outlet). Node 1 is glaciated (Qg>0) but
     # ce=0 (Kg=0). Old code fell to fluvial and incised it; the fix gates on
     # Qg>0 so the glacial branch runs with G=0 -> no erosion (z stays at zo).
-    for erode in (_nonlinear_erode_2d, _linear_erode_2d):
+    # gate: the two serial loops this called are gone; both branches of the
+    # one per-node eroder are asked the same thing.
+    for nu in (2.0, 1.0):                  # the nonlinear and the linear branch
         zo = np.array([0.0, 10.0])
         z = zo.copy()
         Qf = np.array([1.0, 1.0])
         Qg = np.array([0.0, 5.0])          # node 1 under ice
-        Kf = np.array([1.0, 1.0])          # fluvial available
-        Kg = np.array([0.0, 0.0])          # ce = 0 -> no glacial erosion
+        # Ko = 1: fluvial available; Co = ce = 0 -> no glacial erosion
         rec = np.array([0, 0])
         stack = np.array([0, 1])
-        if erode is _nonlinear_erode_2d:
-            erode(z, zo, Qf, Qg, Kf, Kg, 0.5, 0.5, 1.0, 1.0, stack, rec)
-        else:
-            erode(z, zo, Qf, Qg, Kf, Kg, 0.5, 0.5, stack, rec)
+        _erode_modeb_sfr(LAW_EFFEXP, z, zo, Qf, Qg, np.zeros(2),
+                         1.0, 0.0, 0.0, 1.0, nu, 0.5, 0.5, 1.0, 8.0, 300.0,
+                         300.0, 1e5, 0.95, 9e3, 1.0, np.ones(2), stack, rec)
         assert z[1] == zo[1]               # glaciated + ce=0 -> untouched
         assert z[0] == zo[0]
 

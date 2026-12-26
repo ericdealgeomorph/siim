@@ -7,8 +7,8 @@ authors:
   - family-names: Deal
     given-names: Eric
     # orcid: "https://orcid.org/0000-0000-0000-0000"   # add yours
-version: 0.12.0
-date-released: "2026-12-21"
+version: 0.13.0
+date-released: "2026-12-25"
 license: MIT
 repository-code: "https://github.com/ericdealgeomorph/siim"
 url: "https://github.com/ericdealgeomorph/siim"

@@ -48,7 +48,9 @@ class MapMixin:
         arr = getattr(self.model, attr, None)
         if arr is None:
             raise RuntimeError(
-                f"field {field!r} ({attr}) is not stored on this run")
+                f"field {field!r} ({attr}) is not stored on this run"
+                if hasattr(self.model, 'ds_out') else
+                f"no simulation output (field {field!r}): call run() first")
         return np.asarray(arr), cmap, label
 
     def _field_extent(self):

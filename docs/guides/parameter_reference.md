@@ -53,7 +53,7 @@ analytical classes document their own arguments in {doc}`../api/analytical`.
 | `bl` | `0` | m | Base level (water line): scalar or length-`nt` series; in 2D also a per-side dict ({doc}`configuring_a_run`). Ignored by 2D mode A. |
 | `flotation_gate` | `True` | | Fade glacial erosion as the ice nears flotation (modes B to D). `False` is for diagnostics only. |
 | `flotation_ramp` | `0.1` | | Width γ of that fade; ≥ 0, `0` is a hard gate, intended range up to `0.2`. |
-| `border_bed_uplift` | `None → U` | m/yr | Uplift of the outlet bed in modes B to D; `0` freezes it. 1D: scalar; 2D: shaped as `U` (under the escarpment wave, `None` is the wave's local rate). |
+| `border_bed_uplift` | `None → U` | m/yr | Uplift of the outlet bed in modes B to D; `0` holds an outlet under ice, which otherwise rises wherever erosion is slower ({doc}`configuring_a_run`). 1D: scalar; 2D: shaped as `U` (under the escarpment wave, `None` is the wave's local rate). |
 
 `U` takes a scalar or a length-`nt` series in both models, and a map: `(nx,)`,
 `(nx, nt)` or a flat array of `nx*nt` values in row-major `(nx, nt)` order in
@@ -80,7 +80,7 @@ analytical classes document their own arguments in {doc}`../api/analytical`.
 | `hc_over_H` | `None → 1.5` | | Channel-floor datum, `zs = zb + hc_over_H*H` ({doc}`concepts`); > 0. In 2D mode A it sets only the reported bed. |
 | `k` | `1` | | Accumulation-profile exponent of the analytical reference. |
 | `warm_start` | `True` | | Start each solve from the previous step's solution ({doc}`advanced`). |
-| `fluvial_only` | `False` | | Skip the ice calculations in a run that grows no ice; same result, faster. Needs mode B (1D `'eff-exp'`: `mu > 0`). 2D also needs single-flow routing, a scalar `zELA`, the in-house driver, and none of carving, flexure, `trunk_surface`, `overtopping_router`, `routing_filter_factor`, `H_diffusivity`, `toe_slope_correction_2d`, the footprint options, `save_closure_pair` or initial ice. Raises `ValueError` if ice could form. |
+| `fluvial_only` | `False` | | Skip the ice calculations in a run that grows no ice; same result, faster. Needs mode B (1D `'eff-exp'`: `mu > 0`). 2D also needs single-flow routing, a scalar `zELA`, the in-house driver, and none of carving, flexure, `overtopping_router`, `routing_filter_factor`, `H_diffusivity`, `save_closure_pair` or initial ice. Raises `ValueError` if ice could form. |
 
 Prefer `nu` over `ell` and `mu`; the exponent overrides depart from the exact
 pairing of each sliding law with its analytical reference.
@@ -103,7 +103,7 @@ pairing of each sliding law with its analytical reference.
 | `cap_ice_accumulation` | `True` | | Cap accumulation at `P`. `False` is mainly for comparison with the uncapped analytical theory. |
 | `floating_termini` | `True` | | Mode B: ice reaching a closed basin floats. `False` lets a grounded toe carve its overdeepening. |
 | `toe_slope_correction` | `True` | | Exact glacial slope across the terminus ({ref}`toe-slope-1d`); `False` is the uncorrected step. |
-| `toe_bed_gate` | `True` | | Mode B: the terminus correction's last cell is applied only where the bed there sits above the bare reach below it, which stops an overdeepened toe from oscillating. `False` is the ungated step; use it with `xi > 0`, whose toe settles on an overdeepening (the run warns). |
+| `toe_bed_gate` | `True` | | Mode B: the terminus correction's last cell is applied only where the bed there sits above the bare reach below it, which stops an overdeepened toe from oscillating. `False` is the ungated step, best used with `H_relax_tau` ({ref}`toe-slope-1d`); with `xi > 0` the run warns. |
 | `sliding_law='scale-coulomb'` | | | 1D only: Coulomb sliding whose rate depends on the glacier's size, set by `Lambda_c` and `tau_c` ({doc}`concepts`); its analytical reference is, for now, the Coulomb law's, and its terminus is covered in {ref}`toe-slope-1d`. |
 | `Lambda_c` | `8.3` | | `'scale-coulomb'`: slip scale, in shear depths `tau/(rho*g)`. |
 | `xi` | `0` | | Scale exponent of glacial erosion, `E = ce*(ub*(Qg/1 m³/s)**-xi)**ell`, in `[0, 1)`; not with `'eff-exp'`. |
@@ -134,7 +134,7 @@ arrays run in the model's x order, from `L` down to 0.
 | `mfd_exponent` | `1.0` | | MFD weight exponent p in `(S_k/S_max)**p`; > 0. `inf` (or any value above 50, with a warning) sends all flow down the steepest link. |
 | `slope_normalise` | `None → on for 'dinf', 'mfd'` | | Read the gradient magnitude under multi-receiver routing. `False` under `'mfd'` raises; no effect under `'single'`. |
 | `closure_flux` | `None → 'transect_min'` (`'cell'` in mode A) | | Ice flux the thickness and erosion read: `'cell'`, `'transect'` or `'transect_min'` ({doc}`advanced`). |
-| `parallel_erode` | `True` | | Parallel eroder, same results as serial. Under `'mfd'` the default is `True` only on the TBB threading layer. |
+| `parallel_erode` | `True` | | Parallel eroder, same results as serial. No effect under `'dinf'` or `'mfd'` with `slope_normalise=False`. Under `'mfd'` the default is `True` only on the TBB threading layer. |
 
 ### Carving
 
@@ -176,19 +176,12 @@ These are explained in {doc}`advanced`.
 | `inner_passes` | `1` | | Ice-map evaluations per step; above 1 needs modes B to D and the in-house driver. |
 | `inner_relax` | under `'omega'`: `1/3` in mode D; else `1.0` | | `'omega'` update fraction ω in `(0, 1]`. Under an adaptive preset it reports the preset's floor (`0.2` for `'adaptive'`), and any other value raises. |
 | `routing_filter_factor` | `0.0` (`2` in mode D) | | Routing-surface filter width f in ice thicknesses; ≥ 0. Above 0 needs modes B to D, the in-house driver, square cells and no `overtopping_router`. |
-| `overtopping_router` | `False` | | Route by bed or ice surface by how far the ice overtops its valley ({ref}`overtopping-router`). Needs modes B to D, the in-house driver and square cells; not with the routing filter or `trunk_surface`. |
+| `overtopping_router` | `False` | | Route by bed or ice surface by how far the ice overtops its valley ({ref}`overtopping-router`). Needs modes B to D, the in-house driver and square cells; not with the routing filter. |
 | `overtopping_sigma` | `None → max(1500, 4·dx)` | m | Low-pass length of the valley form and the overtopping ratio; its 4σ kernel must fit the grid. |
 | `overtopping_sigma_sheet` | `None → overtopping_sigma` | m | Low-pass length of the sheet form; `0` is unfiltered. |
 | `overtopping_radius` | `None → 10000` | m | Closing radius for valley depth. |
 | `overtopping_band` | `None → (1.5, 3)` | | Overtopping-ratio band `(lo, hi)`, `0 <= lo < hi`. |
 | `channel_bed_bar` | `None → 1.5` in mode D | | Mode D's bed bar `k_B` (≥ 0, `0` off); other modes raise. |
-| `trunk_surface` | `None → False` | | Deprecated and off; to be removed. Fabricated converging routing surface (modes B, C). |
-| `trunk_dip_k` | `None → 1.0` under `'mfd'`, else `0.6` | | Cross-valley dip coefficient of `trunk_surface`. |
-| `toe_slope_correction_2d` | `False` | | Experimental 2D version of the 1D toe correction (in-house driver). |
-| `footprint_from_H` | `False` | | Experimental: below-ELA footprint width `alpha_g*H` in place of the Hack width (in-house driver). |
-| `footprint_width_factor` | `1.0` | | Experimental factor on the below-ELA footprint width (in-house driver); > 0. |
-| `router_backend` | `'inhouse_d8'` | | Reserved; the only accepted value. |
-| `numerics_backend` | `'inhouse'` | | Reserved; the only accepted value. |
 
 ## Input checks (2D)
 

@@ -720,12 +720,12 @@ def test_erosion_monotonic_in_dt():
     """Review repro: a 6-node power-law chain eroded ~100 m/node at dt=1e4
     but EXACTLY 0 at dt=1e5 (the larger step pushed the Newton into its
     2-cycle). Total erosion must be positive and monotonic in dt."""
-    from siim._core.eroders import _power_erode_2d
+    from siim._core.eroders import _erode_modeb_sfr
+    from siim._core.solvers import LAW_POWER
     n_nodes, L = 6, 100.0
     rec = np.array([0, 0, 1, 2, 3, 4], dtype=np.int64)
     stack = np.arange(n_nodes, dtype=np.int64)      # receivers before donors
-    t = 0.9                                         # = 3*ell/2, ell = 0.6
-    base = 1e-4 * (2.3e-4 * 300.0 ** 2 / 10.0 ** 2) ** 0.3
+    nu = 1.0                                        # t = 9*nu/10 = 0.9
 
     def total_erosion(dt):
         z = np.linspace(0.0, 500.0, n_nodes).copy()
@@ -733,10 +733,9 @@ def test_erosion_monotonic_in_dt():
         Qf = np.full(n_nodes, 1e6)
         Qg = np.full(n_nodes, 1e7)
         H = np.full(n_nodes, 100.0)
-        Kf = np.full(n_nodes, dt / L ** 1.0 * 1e-6)
-        Kg = np.full(n_nodes, dt / L ** t * base)
-        _power_erode_2d(z, zo, Qf, Qg, H, Kf, Kg, 0.5, 1.0, t, 300.0,
-                        stack, rec)
+        _erode_modeb_sfr(LAW_POWER, z, zo, Qf, Qg, H,
+                         1e-6, 0.0, 1e-4, 1.0, nu, 0.5, 0.0, 2.3e-4, 10.0, 300.0,
+                         300.0, 1e5, 0.95, 9e3, dt, np.full(n_nodes, L), stack, rec)
         return float((zo - z)[1:].sum())
 
     eroded = [total_erosion(dt) for dt in (1e3, 1e4, 1e5, 1e6)]

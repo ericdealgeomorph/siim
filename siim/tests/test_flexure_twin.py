@@ -267,7 +267,7 @@ def test_flexure_rebound_zeroed_on_fixed_borders():
         fixed edges the way the caller's block uplift leaves it. No ice."""
         dh = np.broadcast_to(dh, (ny, nx)) * uplift_mask(border_status, (ny, nx))
         rebound, _ = glacial_flexure_step(
-            zero, zero, dh, zero, 5.0, (xl / (nx - 1)) * (yl / (ny - 1)),
+            zero, zero, dh, zero, 5.0,
             rhos, rhoa, Te, _ibc_from_border_status(border_status), (ny, nx),
             (yl, xl), zero, False, flexure)
         return rebound
@@ -397,3 +397,17 @@ def test_flexure_is_periodic_along_a_looped_axis():
         np.testing.assert_allclose(w_of(diff, 0, wrap_y=True, wrap_x=True),
                                    -diff * rhos * _G / (rhoa * _G + D * k ** 4),
                                    rtol=0, atol=1e-15)
+
+
+@pytest.mark.pin
+@pytest.mark.parametrize('ibc', [0, 1111], ids=['free', 'fixed'])
+@pytest.mark.parametrize('n', [31, 33, 51, 64, 101, 128, 201])
+def test_a_mirrored_load_gives_the_mirrored_deflection(n, ibc):
+    """The padded box is centred on the domain at every grid size: an odd pad
+    held the plate one cell further out on one side (2.9 % at n = 33)."""
+    load = np.random.default_rng(4).uniform(-1.0, 0.0, (n, n))
+    args = (n, n, 5e4, 5e4, 2800.0, 3200.0, 35e3, ibc)
+    w = _inhouse_deflection(load, *args)
+    for flip in (np.s_[::-1, :], np.s_[:, ::-1]):
+        np.testing.assert_allclose(_inhouse_deflection(load[flip], *args), w[flip],
+                                   rtol=0, atol=1e-9 * np.abs(w).max())

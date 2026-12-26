@@ -67,8 +67,8 @@ fig, axes = a.plot.profile()
 
 The outlet is on the left, the divide on the right. The dashed lines are the
 closed-form steady state of `siim.analytical` for the same parameters, an
-approximation: here its glacier is 19.3 km long against the run's 20.5 km, and
-its divide stands at 3582 m against the run's 3812 m. The arrays behind the
+approximation: here its glacier is 19.2 km long against the run's 20.5 km, and
+its divide stands at 3585 m against the run's 3812 m. The arrays behind the
 plot, such as `a.zb_out` (bed) and `a.H_out` (ice thickness), have shape
 `(nx, n_frames)` along `a.x`.
 

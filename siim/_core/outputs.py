@@ -11,9 +11,12 @@ and the mode/flag-conditional rows. ``_unpack_outputs`` / ``save`` / ``load``
 consume the exact keys constructed here; see
 ``docs/guides/outputs_and_io.md`` for the public output contract.
 
+:func:`describe` then labels the dataset, whichever driver made it.
+
 xarray is the only heavy import; it stays function-local so
 ``import siim._core.outputs`` costs nothing until a dataset is built.
 """
+import json
 import warnings
 
 import numpy as np
@@ -134,6 +137,64 @@ def build_dataset(buffers, spec, t_out, x, y, tstep):
     if any(dims == _EDGE for _n, _dt, dims in spec):
         coords['side'] = list(SIDES)
     return xr.Dataset(data_vars, coords=coords)
+
+
+#: ``ds_out`` variable -> (the model attribute it becomes, units, long name).
+#: '1' is the netCDF convention for a dimensionless field. "per step" rows hold
+#: the amount of the one step ``dt`` that follows the frame's time.
+_LABELS = {
+    'glacial_spl__bedrock_surface': ('zb_out', 'm', 'channel-floor bed elevation'),
+    'glacial_spl__ice_thickness': ('H_out', 'm', 'width-mean ice thickness'),
+    'glacial_flow__ice_flux': ('Qg_out', 'm3 yr-1', 'ice discharge'),
+    'glacial_flow__water_flux': ('Qf_out', 'm3 yr-1', 'water discharge'),
+    'glacial_flow__area': ('area_out', 'm2', 'drainage area'),
+    'glacial_flow__basin_ids': ('basin_out', '1', 'basin id'),
+    'glacial_flow__receivers_2d': ('receivers_out', '1', 'flat index of the receiver cell'),
+    'glacial_flow__stack_2d': ('stack_out', '1', 'flat indices of the cells in routing order'),
+    'glacial_spl__erosion_rate': ('erosion_rate_out', 'm yr-1', 'erosion rate'),
+    'glacial_spl__denudation': ('denudation_out', 'm', 'rock removed per step, carving included'),
+    'uplift__uplift': (None, 'm', 'imposed uplift per step'),
+    'sediment__flux': ('sediment_flux_out', 'm3', 'sediment passing the cell per step'),
+    'sediment__cumulative': ('eroded_volume_out', 'm3', 'sediment passed by the cell since the start'),
+    'sediment__edge_flux': ('sediment_edge_flux_out', 'm3', 'sediment leaving the edge per step'),
+    'sediment__edge_cumulative': ('sediment_edge_cumulative_out', 'm3',
+                                  'sediment that left the edge since the start'),
+    'flexure__rebound': ('rebound_out', 'm', 'flexural displacement per step, up positive'),
+    'glacial_spl__hc_cell': ('hc_cell_out', '1', 'ice column at the channel floor over the width-mean thickness'),
+    'glacial_spl__channel': ('channel_out', '1', 'channel class: 1 channel, 0 sheet or no ice'),
+    'glacial_spl__closure_ice_flux': ('closure_Qg_out', 'm3 yr-1', "the thickness closure's own ice discharge"),
+    'glacial_spl__closure_ice_thickness': ('closure_H_out', 'm', "the thickness closure's own ice thickness"),
+    'time': ('output_times', 'yr', 'model time'),
+    'tstep': ('t', 'yr', 'model time of every step'),
+    'x': (None, 'm', 'distance from the left edge'),
+    'y': (None, 'm', 'distance from the bottom edge (row 0)'),
+    'side': (None, None, 'domain edge'),
+}
+
+
+def describe(ds, mode, model, version, parameters):
+    """Label ``ds_out`` in place, so a netCDF file of it explains itself: the
+    ``units``, ``long_name`` and ``siim_name`` (the model attribute) of each
+    variable, and on the dataset ``siim_mode``, ``siim_model``, ``siim_version`` and
+    ``siim_parameters`` (JSON). Adds attributes only; the values are untouched."""
+    topo = (('z_out', 'm', 'ice-surface elevation') if mode == 'A' else
+            ('zb_out', 'm', 'channel-floor bed elevation'))
+    for name, (attr, units, long_name) in {**_LABELS, 'topography__elevation': topo}.items():
+        if name in ds.variables:
+            labels = dict(units=units, long_name=long_name, siim_name=attr)
+            ds[name].attrs.update({k: v for k, v in labels.items() if v is not None})
+    # the prefix is needed: scipy's netCDF writer keeps its own state in `mode`
+    ds.attrs.update(title='siim glacial-fluvial landscape evolution run',
+                    siim_model=model, siim_mode=mode, siim_version=version,
+                    siim_parameters=json.dumps(parameters, default=_jsonable))
+
+
+def _jsonable(value):
+    """A JSON stand-in for a parameter json cannot write: arrays as lists,
+    large ones (a topography, a field series) as their shape only."""
+    if isinstance(value, (np.ndarray, np.generic)):
+        return value.tolist() if value.size <= 10_000 else f'array of shape {value.shape}'
+    return str(value) if hasattr(value, '__fspath__') else type(value).__name__
 
 
 # --- receiver-network views of receivers_out (shared by the model's data

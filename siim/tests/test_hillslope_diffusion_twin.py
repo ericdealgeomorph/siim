@@ -3,7 +3,7 @@
 The in-house numba ADI (:func:`siim._core.hillslope.diffuse`) matches the
 fastscapelib-fortran ``Diffusion.f90`` (v2.8.4) stencil while using an
 independently expressed Thomas recurrence. For the spatially-uniform ``kd``
-(scalar ``D``) siim uses, the two agree bit-for-bit. This drives the fortran
+(scalar ``D``) siim uses and fixed edges, the two agree bit-for-bit. This drives the fortran
 through the exact context ops the stock ``LinearDiffusion`` process uses (set
 ``kd`` / ``kdsed=-1`` / ``h`` / ``dt`` in the fortran context, call
 ``fs.diffusion()``, read ``h`` back) and diffs against the in-house solve.
@@ -64,9 +64,15 @@ def _fortran_diffuse(z0, D, dt, nsteps, nx, ny, xl, yl, ibc):
 @pytest.mark.parametrize('mix', list(_MIXES), ids=list(_MIXES))
 def test_hillslope_diffusion_twin(mix, grid, nsteps):
     """in-house ADI == fortran fs.diffusion bit-for-bit (rtol 1e-12 minimum) for
-    scalar kd, every ibc mix, 1 and many steps, square and anisotropic grids."""
+    scalar kd and four fixed edges, 1 and many steps, square and anisotropic
+    grids. Free edges leave the fortran on purpose (it freezes free columns and
+    diffuses free rows at half strength), so there one short step matches it off
+    those edges only (D dt/dx^2 = 5e-7: what reaches the next cell is below rtol)."""
     ny, nx, yl, xl = grid[1], grid[0], grid[3], grid[2]
     ibc = _MIXES[mix]
+    free_x, free_y = ibc % 10 == 0, ibc < 1000
+    if (free_x or free_y) and nsteps > 1:
+        pytest.skip(reason="the fortran's free edges differ, and the difference spreads inward")
     D, dt = 1e-3, 200.0
     rng = np.random.RandomState(3)
     z0 = rng.rand(ny, nx) * 100.0 + np.linspace(0, 300, ny)[:, None]
@@ -76,6 +82,13 @@ def test_hillslope_diffusion_twin(mix, grid, nsteps):
     for _ in range(nsteps):
         zi = diffuse(zi, D, dt, nx, ny, xl, yl, ibc)
 
+    # gate: free edges take the full step in siim since the closed-edge fixes, not in the fortran
+    if free_x:
+        assert np.abs(zi - zf)[1:-1, [0, -1]].max() > 1e-6
+    if free_y:
+        assert np.abs(zi - zf)[[0, -1], 1:-1].max() > 1e-6
+    off_edge = np.s_[int(free_y):ny - int(free_y), int(free_x):nx - int(free_x)]
+    zi, zf = zi[off_edge], zf[off_edge]
     d = np.abs(zi - zf)
     rel = float(np.max(d / np.maximum(np.abs(zf), 1e-30)))
     ulp = float(np.max(d / np.maximum(np.spacing(np.abs(zf)), 1e-300)))

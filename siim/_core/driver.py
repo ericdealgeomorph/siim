@@ -49,11 +49,9 @@ Outside mode D no call changes.
 FIREWALL (Map 1 §2), in three clauses. (1) The routing surface
 ``zs_route = routing_surface(post_uplift, hc, x)``, built on the lagged pass
 iterate, reaches the router graph and the mass-balance surface (the hillslope
-diffusion acts on the post-uplift bed since 0.11.0). (2) The fabricated trunk V (``trunk_surface``) and the
-filtered surface (``routing_filter_factor`` > 0; exclusive outside mode D, where
-both apply, the filter acting on the fabricated V) and the overtopping-gated
-surface (``overtopping_router``, :mod:`siim._core.overtopping`; never with the V
-nor the filter) are
+diffusion acts on the post-uplift bed since 0.11.0). (2) The filtered surface
+(``routing_filter_factor`` > 0) and the overtopping-gated surface
+(``overtopping_router``, :mod:`siim._core.overtopping`; never with the filter) are
 ``zs_router``: they construct the router input ALONE. Nothing routed reaches a
 flux closure, the carve, the flexure load or the outputs — the mode-B kernel
 reconstructs its OWN ``zs = zb + hc*H`` from raw H for every closure/erosion
@@ -64,13 +62,11 @@ inputs downstream. Consumer audit of the two surfaces (2026-09-22):
 ``zs_router`` -> ``cfg.route`` only; ``zs_route`` -> ``accumulate_glacial_flow``,
 the mode-A step (mode A: the plain post-uplift surface, no device applies),
 and in mode A alone ``_inhouse_diffuse`` and the ``diff_erosion`` subtraction. The xsimlab adapter
-mirrors the two as ``SurfaceToErode.elevation`` and the ``router_surface``
-group (``TrunkSurfaceToErode.routing_elevation``). (3) Mode D's diagnostic
+has ``zs_route`` alone, as ``SurfaceToErode.elevation``. (3) Mode D's diagnostic
 slab ``zb + H``, its filtered twin, its graph and its flux
 (:func:`_diagnostic_discharge`) feed the channel/sheet class ONLY.
 
-Routing is INJECTED as a callable (``cfg.route``) — the fortran backend at S3,
-the in-house D8 producer at S4 — so this module stays framework-free (no
+Routing is INJECTED as a callable (``cfg.route``), so this module stays framework-free (no
 xsimlab / fastscape / fastscapelib import). The flexure plate solve is injected
 too (``cfg.flexure_solve``); the in-house hillslope diffuser
 (:func:`siim._core.hillslope.diffuse`) is called directly.
@@ -78,37 +74,23 @@ too (``cfg.flexure_solve``); the in-house hillslope diffuser
 import numpy as np
 from tqdm import tqdm
 
-from ..constants import (ADAPTIVE_GROWTH, ADAPTIVE_SHRINK, INNER_DAMPING,
-                         INNER_DAMPING_FLOORS, INNER_RELAX_BARE_H, REGIME_ICY_H,
-                         TOE_SLOPE_CORRECTION_2D, FOOTPRINT_FROM_H,
-                         FOOTPRINT_WIDTH_FACTOR)
+from ..constants import (ADAPTIVE_GROWTH, ADAPTIVE_SHRINK,
+                         INNER_DAMPING_FLOORS, INNER_RELAX_BARE_H, REGIME_ICY_H)
 from .fluvial import accumulate_water_flow, run_fluvial_kernel
 from .hillslope import diffuse as _inhouse_diffuse
 from .outputs import output_spec, allocate_buffers
 from .overtopping import router_surface as overtopping_surface, valley_depth
 from .regime import channel_class, swap, smooth_icy
+from .skeleton import last_finite
 from .step import (
     routing_surface, filter_routing_surface,
-    _fabricate_trunk_surface, border_inherits,
+    border_inherits,
     hc_cell_field,
     accumulate_glacial_flow, accumulate_sheet_ice_flow,
     run_modeA_step, run_modeB_kernel, carve_bed,
     accumulate_sediment, edge_sediment, glacial_flexure_step, sum_erosion,
-    compose_vertical_motion, transect_flux, toe_phi, SIDE_SLICES, uplift_mask,
+    compose_vertical_motion, transect_flux, SIDE_SLICES, uplift_mask,
 )
-
-
-def _edge_border_mask(border_status, shape):
-    """Non-looped domain edges (base-level borders), as the trunk-surface
-    fabrication excludes them (TrunkSurfaceToErode.initialize)."""
-    ny, nx = shape
-    bs = list(np.broadcast_to(border_status, 4))   # [left, right, bottom, top]: 2 = row 0
-    border = np.zeros((ny, nx), dtype=bool)
-    if bs[0] != 'looped': border[:,  0] = True
-    if bs[1] != 'looped': border[:, -1] = True
-    if bs[2] != 'looped': border[0,  :] = True
-    if bs[3] != 'looped': border[-1, :] = True
-    return border
 
 
 def _diagnostic_discharge(cfg, zb, H, surface_forcing, zELA, runoff, shape):
@@ -125,7 +107,7 @@ def _diagnostic_discharge(cfg, zb, H, surface_forcing, zELA, runoff, shape):
     rt = cfg.route(zr)
     Q = accumulate_sheet_ice_flow(
         zs, surface_forcing, zELA, cfg.beta, runoff, cfg.cell_area, shape,
-        rt.stack, rt.receivers, rt.nb_receivers, rt.weights, beta_abl=getattr(cfg, 'beta_abl', None))
+        rt.stack, rt.receivers, rt.nb_receivers, rt.weights, beta_abl=cfg.beta_abl)
     icy = H > REGIME_ICY_H
     return np.where(icy & (Q > 0), Q / (cfg.alpha_g * np.where(icy, H, 1.0)), 0.0)
 
@@ -153,14 +135,21 @@ def _bl_field(bl_sides, shape, k):
     return field.ravel()
 
 
+def _base_level(cfg, shape, k):
+    """The base level of step ``k``: the per-side field (:func:`_bl_field`), or
+    the scalar."""
+    return (_bl_field(cfg.bl_sides, shape, k) if cfg.bl_sides is not None
+            else _slice_forcing(cfg.bl_series, cfg.bl, k))
+
+
 def _adaptive(cfg):
     """The adaptive damping presets are on (constants.INNER_DAMPING_FLOORS)."""
-    return getattr(cfg, 'inner_damping', INNER_DAMPING) in INNER_DAMPING_FLOORS
+    return cfg.inner_damping in INNER_DAMPING_FLOORS
 
 
 def _regime(cfg):
     """Mode D's valley <-> sheet devices are on (constants.HC_SHEET)."""
-    return cfg.mode == 'B' and bool(getattr(cfg, 'regime_switch', False))
+    return cfg.mode == 'B' and bool(cfg.regime_switch)
 
 
 #: The cross-step state a restart carries (:meth:`siim.siim2d.siim.restart_state`),
@@ -174,6 +163,10 @@ def _regime(cfg):
 RESTART_GROUPS = {
     'surface': (lambda cfg: True, {'topography': (None, np.float64, None, None)}),
     'ice': (lambda cfg: True, {'ice_thickness': (0.0, np.float64, 0.0, None)}),
+    # the last finite base level at the outlets, which a fall is measured from
+    # (skeleton._outlets_follow_bl); cold: none, so the first step is no fall
+    'base_level': (lambda cfg: cfg.mode == 'B',
+                   {'base_level': (-np.inf, np.float64, None, None)}),
     # the plate's previous ice column
     'flexure': (lambda cfg: bool(cfg.flexure),
                 {'flexure_column': (0.0, np.float64, 0.0, None)}),
@@ -227,12 +220,14 @@ def run_loop(cfg):
     :data:`RESTART_GROUPS` group the run uses), from which a restarted loop
     continues this one.
     ``cfg`` is the resolved-parameter bundle assembled by
-    :meth:`siim.siim2d.siim._run_inhouse` (see that method for the field
-    contract); its optional ``initial_state`` (None, or a dict keyed as
-    ``end_state``) is the state the loop starts on, each group it lacks
-    starting cold (the topography from ``cfg.initial_surface``).
+    :meth:`siim.siim2d.siim._build_driver_config` (see that method for the
+    field contract). Every field is required: a hand-built bundle that misses
+    or misspells one raises AttributeError instead of running on a default.
+    Its ``initial_state`` (None, or a dict keyed as ``end_state``) is the
+    state the loop starts on, each group it lacks starting cold (the
+    topography from ``cfg.initial_surface``).
     ``cfg.fluvial_only`` hands the run to :func:`_run_loop_fluvial`."""
-    if getattr(cfg, 'fluvial_only', False):
+    if cfg.fluvial_only:
         return _run_loop_fluvial(cfg)
     ny, nx = int(cfg.ny), int(cfg.nx)
     shape = (ny, nx)
@@ -247,7 +242,7 @@ def run_loop(cfg):
     track_sediment = cfg.sediment or cfg.sediment_edge   # both need the routed flux
 
     # --- cross-step state owned by the driver (cold, or carried by a restart) ---
-    init = getattr(cfg, 'initial_state', None) or {}
+    init = cfg.initial_state or {}
     check_restart_groups(init)                    # (the facade checks it too)
     start = _start_state(cfg, init, shape)
     topo = start['topography']
@@ -265,13 +260,14 @@ def run_loop(cfg):
     edge_cum = np.zeros(4) if cfg.sediment_edge else None   # NaN off fixed sides
 
     is_mode_b = cfg.mode == 'B'
-    closure_flux = getattr(cfg, 'closure_flux', 'cell')
+    bl_prev = start['base_level'].ravel() if is_mode_b else None
+    closure_flux = cfg.closure_flux
     closure_transect = is_mode_b and closure_flux != 'cell'
     closure_min_rule = closure_flux == 'transect_min'
     # gamma effective-slope normalisation (constants.MFD_GAMMA_FLOOR): resolved
     # by the facade (_core.router.SLOPE_NORMALISED_ROUTERS -> on for D-inf and
     # MFD, off for single-flow, where gamma == 1 identically).
-    slope_normalise = bool(getattr(cfg, 'slope_normalise', False))
+    slope_normalise = bool(cfg.slope_normalise)
     # Within-step damped iteration (constants.INNER_PASSES / INNER_RELAX;
     # validated by the facade in _core.router.check_inner_loop_config).
     inner_passes = int(cfg.inner_passes)
@@ -286,37 +282,18 @@ def run_loop(cfg):
     routing_filter_factor = float(cfg.routing_filter_factor)
     # Overtopping-gated router surface (constants.OVERTOPPING_ROUTER; resolved
     # and validated by the facade): its knobs, or None = off, no call below.
-    overtopping = getattr(cfg, 'overtopping_router', None) if is_mode_b else None
+    overtopping = cfg.overtopping_router if is_mode_b else None
     if overtopping is not None:
-        if cfg.trunk_surface:   # (the facade refuses it; kept for direct run_loop callers)
-            raise ValueError("overtopping_router requires trunk_surface=False: "
-                             "the overtopping surface would replace the fabricated V.")
-        if getattr(cfg, 'routing_filter_factor', 0.0):   # (as the trunk V: the facade refuses it too)
+        if cfg.routing_filter_factor:   # (the facade refuses it; kept for direct run_loop callers)
             raise ValueError("overtopping_router requires routing_filter_factor=0: "
                              "the two are never combined.")
         # the outlet guard's edges: the 'fixed_value' rings alone
         ot_border = uplift_mask(cfg.border_status, shape) == 0
-    # EXPERIMENTAL 2D toe slope correction (constants.TOE_SLOPE_CORRECTION_2D):
-    # the kernels read the accumulator's pre-clamp ice flux and the law's toe
-    # exponent; the dict keeps the factor's work arrays. Off: no call below
-    # changes.
-    toe = None
-    if getattr(cfg, 'toe_slope_correction_2d', TOE_SLOPE_CORRECTION_2D):
-        toe = (np.empty(ny * nx), toe_phi(cfg.law_code, cfg.gp), {})
-    # EXPERIMENTAL ablation footprint (constants.FOOTPRINT_FROM_H and
-    # FOOTPRINT_WIDTH_FACTOR): the below-ELA footprint width alpha_g*x in place
-    # of the Hack width, and its factor f. Off and f = 1: no call below changes.
-    footprint_from_H = getattr(cfg, 'footprint_from_H', FOOTPRINT_FROM_H)
-    footprint_f = getattr(cfg, 'footprint_width_factor', FOOTPRINT_WIDTH_FACTOR)
     spec = output_spec(cfg.mode, cfg.flexure, cfg.sediment, cfg.sediment_edge,
                        regime_switch=regime, closure_flux=closure_flux,
                        inner_relax=inner_relax, save_closure_pair=cfg.save_closure_pair)
     buffers = allocate_buffers(spec, cfg.nt_out, ny, nx)
     # --- persistent per-run scratch (allocation only; no semantic state) ---
-    if is_mode_b and cfg.trunk_surface:
-        tb_border = _edge_border_mask(cfg.border_status, shape)
-        tb_off = np.empty(shape); tb_D = np.empty(shape)
-        tb_SRC = np.empty(shape, dtype=np.int64)
     if is_mode_b and cfg.carve:
         cv_off = np.empty(shape); cv_D = np.empty(shape)
         cv_SRC = np.empty(shape, dtype=np.int64); cv_zbk = np.empty(ny * nx)
@@ -328,7 +305,7 @@ def run_loop(cfg):
     bar = tqdm(total=nt - 1) if cfg.progress_bar else None
     jf = 0
 
-    bbu_fn = getattr(cfg, 'bbu_fn', None)   # per-step border uplift (the escarpment wave)
+    bbu_fn = cfg.bbu_fn   # per-step border uplift (the escarpment wave)
     for k in range(nt - 1):
         dt = float(t[k + 1] - t[k])
 
@@ -337,8 +314,7 @@ def run_loop(cfg):
         surface_forcing = uplift                  # TectonicForcing group sum (1 member)
         zELA_k = _slice_forcing(cfg.zELA_series, cfg.zELA, k)
         runoff_k = _slice_forcing(cfg.runoff_series, cfg.P, k)
-        bl_k = (_bl_field(cfg.bl_sides, shape, k) if cfg.bl_sides is not None
-                else _slice_forcing(cfg.bl_series, cfg.bl, k))
+        bl_k = _base_level(cfg, shape, k)
         bbu_k = bbu_fn(k, dt) if bbu_fn is not None else _slice_forcing(cfg.bbu_series, cfg.bbu_static, k)
 
         if is_mode_b:
@@ -375,27 +351,17 @@ def run_loop(cfg):
             else:   # mode A: SurfaceAfterTectonics (plain post-uplift surface)
                 zs_route = topo + surface_forcing
 
-            # --- the router's surface (FIREWALL, module docstring): the fabricated
-            # V and/or the filtered surface (mode B/C; exclusive outside mode D, whose s
-            # fades each where the other applies) feed the router ALONE
+            # --- the router's surface (FIREWALL, module docstring): the overtopping
+            # or the filtered surface (mode B/C/D) feeds the router ALONE
             zs_router = zs_route
-            if cfg.trunk_surface:
-                zb_pu = zs_route - hc_route * x  # match the shell subtraction exactly
-                # the V blended per SOURCE by s in mode D (inside)
-                zs_router = _fabricate_trunk_surface(
-                    zs_route, zb_pu, x, tb_border, cfg.alpha_g,
-                    cfg.dx, cfg.dy, cfg.trunk_dip_k, cfg.trunk_dip_floor,
-                    tb_off, tb_D, tb_SRC, cfg.wrap_y, cfg.wrap_x, s_conf=s_conf)
             if overtopping is not None:
                 # the bed where the valley holds the ice, the ice where it
-                # overtops it (siim._core.overtopping; never with the V)
+                # overtops it (siim._core.overtopping)
                 zs_router = overtopping_surface(
                     post_uplift, zs_route, hc_route, x, ot_dv, overtopping.sigma_cells,
                     overtopping.sigma_sheet_cells, overtopping.band,
                     cfg.wrap_y, cfg.wrap_x, ot_border)
-            if routing_filter_factor and (regime or not cfg.trunk_surface):
-                # (exclusive of the V outside mode D, as the facade
-                # guards; kept here for direct run_loop callers)
+            if routing_filter_factor:
                 # the filter's thickness fades with s: a valley cell opens no
                 # window and weighs nothing in a sheet neighbour's
                 H_f = x if not regime else x * (1.0 - s_conf)
@@ -411,9 +377,7 @@ def run_loop(cfg):
                 cfg.cell_area, cfg.width_hack_k, cfg.width_hack_p, shape,
                 rt.stack, rt.receivers, rt.nb_receivers, rt.weights, rt.lengths,
                 rt.basin if topo_out and p == inner_passes - 1 else None,
-                s_conf=s_conf, raw_out=None if toe is None else toe[0],
-                width=cfg.alpha_g * x if footprint_from_H else None,
-                width_factor=footprint_f, beta_abl=getattr(cfg, 'beta_abl', None))
+                s_conf=s_conf, beta_abl=cfg.beta_abl)
 
             # --- erosion kernel (solves F(x); FIREWALL: raw iterate, own zs) ---
             if is_mode_b:
@@ -436,8 +400,8 @@ def run_loop(cfg):
                     rt.lengths, shape, cfg.dx, cfg.dy, bbu_k, bl_k,
                     cfg.flotation_gate, cfg.flotation_ramp, cfg.parallel_erode,
                     cfg.wrap_y, cfg.wrap_x, slope_normalise,
-                    hc_cell=hc_cell.ravel() if regime else None, toe=toe,
-                    warm_start=cfg.warm_start)
+                    hc_cell=hc_cell.ravel() if regime else None,
+                    warm_start=cfg.warm_start, bl_prev=bl_prev)
                 # Commit the move. omega == 1 is a DIRECT assignment: evaluating
                 # x + 1*(F - x) rounds (1000.0 + 1*(0.1 - 1000.0) != 0.1), which
                 # would cost the bit-for-bit default. Never in place — the first
@@ -462,10 +426,11 @@ def run_loop(cfg):
                     zs_route, x, ice_flux, water_flux, cfg.law_code, cfg.gp,
                     dt_pass, rt.stack, rt.receivers, rt.nb_receivers, rt.weights,
                     rt.lengths, hc, shape, slope_normalise, cfg.dx, cfg.dy,
-                    cfg.wrap_y, cfg.wrap_x, toe=toe)
+                    cfg.wrap_y, cfg.wrap_x)
         H = x                                      # H(t) = the committed state
 
         if is_mode_b:
+            bl_prev = last_finite(bl_k, bl_prev)
             if regime:
                 # mode D: the class from the COMMITTED H and the bed the
                 # kernel just eroded (zb_flat, before the carve), read on the
@@ -513,7 +478,7 @@ def run_loop(cfg):
         # --- flexure (optional) ---
         if cfg.flexure:
             rebound, col_prev = glacial_flexure_step(
-                topo, denudation, surface_forcing, H, cfg.alpha_g, cfg.cell_area,
+                topo, denudation, surface_forcing, H, cfg.alpha_g,
                 cfg.lithos_density, cfg.asthen_density, cfg.e_thickness, cfg.ibc,
                 shape, length, col_prev, cfg.ice_load, cfg.flexure_solve,
                 s_conf=s_conf, wrap_y=cfg.wrap_y, wrap_x=cfg.wrap_x)
@@ -522,8 +487,7 @@ def run_loop(cfg):
 
         # --- erosion group sum + vertical-motion composition ---
         erosion_total = sum_erosion(glacial_erosion, diff_erosion)
-        surface_up, _bedrock_up = compose_vertical_motion(
-            surface_forcing, surface_forcing, rebound, erosion_total)
+        surface_up = compose_vertical_motion(surface_forcing, rebound, erosion_total)
 
         # --- sediment (optional) ---
         if track_sediment:
@@ -588,6 +552,7 @@ def run_loop(cfg):
     # the state the next step would start on (the loop's own arrays; the
     # facade's restart_state() copies): a restart from it continues this run
     carried = dict(topography=topo, ice_thickness=H, flexure_column=col_prev,
+                   base_level=np.nan_to_num(bl_prev).reshape(shape) if is_mode_b else None,
                    regime_s=s_rel, regime_icy=icy_rel, regime_s_conf=s_conf,
                    regime_s_datum=s_datum)
     if adaptive:
@@ -622,23 +587,22 @@ def _run_loop_fluvial(cfg):
     ny, nx = int(cfg.ny), int(cfg.nx)
     shape = (ny, nx)
     if (cfg.flexure or cfg.carve or cfg.mode != 'B' or _regime(cfg)
-            or cfg.trunk_surface or cfg.zELA_series is not None
-            or cfg.overtopping_router is not None or cfg.routing_filter_factor
-            or cfg.toe_slope_correction_2d or cfg.footprint_from_H):
+            or cfg.zELA_series is not None
+            or cfg.overtopping_router is not None or cfg.routing_filter_factor):
         # (the guard for direct run_loop callers: siim2d's constructor refuses
         # these and every other device that reads or makes ice; single-flow
         # routing is checked on the first route below)
         raise ValueError("fluvial_only needs mode B without carve, flexure, "
-                         "trunk_surface, a zELA series, overtopping_router, "
-                         "the routing filter, the toe correction or the H "
-                         "footprint")
+                         "a zELA series, overtopping_router "
+                         "or the routing filter")
     zELA = float(cfg.zELA)
-    init = getattr(cfg, 'initial_state', None) or {}
+    init = cfg.initial_state or {}
     check_restart_groups(init)
     start = _start_state(cfg, init, shape)
     topo = start['topography']
     if np.any(start['ice_thickness'] > 0.0):
         raise ValueError("fluvial_only: the start state carries ice")
+    bl_prev = start['base_level'].ravel()
     H = np.zeros(shape)                       # no ice, ever
     ice_flux = np.zeros(shape)
     adaptive = _adaptive(cfg)
@@ -646,7 +610,7 @@ def _run_loop_fluvial(cfg):
         w_cell, d_prev = start['damping_weight'], start['damping_prev_move']
         inner_passes, inner_relax = int(cfg.inner_passes), float(cfg.inner_relax)
         no_move = np.zeros(shape)             # never written: the loop only rebinds
-    closure_flux = getattr(cfg, 'closure_flux', 'cell')
+    closure_flux = cfg.closure_flux
     track_sediment = cfg.sediment or cfg.sediment_edge
     cum = np.zeros(shape) if cfg.sediment else None
     edge_cum = np.zeros(4) if cfg.sediment_edge else None
@@ -661,13 +625,12 @@ def _run_loop_fluvial(cfg):
     cur = {'glacial_spl__ice_thickness': H, 'glacial_flow__ice_flux': ice_flux}
     bar = tqdm(total=nt - 1) if cfg.progress_bar else None
     jf = 0
-    bbu_fn = getattr(cfg, 'bbu_fn', None)
+    bbu_fn = cfg.bbu_fn
     for k in range(nt - 1):
         dt = float(t[k + 1] - t[k])
         surface_forcing = cfg.uplift_fn(k, dt)
         runoff_k = _slice_forcing(cfg.runoff_series, cfg.P, k)
-        bl_k = (_bl_field(cfg.bl_sides, shape, k) if cfg.bl_sides is not None
-                else _slice_forcing(cfg.bl_series, cfg.bl, k))
+        bl_k = _base_level(cfg, shape, k)
         bbu_k = bbu_fn(k, dt) if bbu_fn is not None else _slice_forcing(cfg.bbu_series, cfg.bbu_static, k)
         post_uplift = topo + surface_forcing
         # the surface the stock mass balance reads (accumulate_glacial_flow's
@@ -687,15 +650,15 @@ def _run_loop_fluvial(cfg):
         zb_flat = post_uplift.flatten()
         run_fluvial_kernel(zb_flat, water_flux, cfg.law_code, cfg.gp, dt,
                            rt.stack, rt.receivers, rt.lengths, shape, bbu_k,
-                           bl_k, cfg.parallel_erode)
+                           bl_k, cfg.parallel_erode, bl_prev)
+        bl_prev = last_finite(bl_k, bl_prev)
         denudation = (post_uplift.ravel() - zb_flat).reshape(shape)
 
         diffused = _inhouse_diffuse(post_uplift, cfg.D, dt, nx, ny, cfg.xl, cfg.yl,
                                     cfg.ibc, cfg.wrap_y, cfg.wrap_x)
         diff_erosion = post_uplift.reshape(shape) - diffused
         erosion_total = sum_erosion(denudation, diff_erosion)
-        surface_up, _bedrock_up = compose_vertical_motion(
-            surface_forcing, surface_forcing, None, erosion_total)
+        surface_up = compose_vertical_motion(surface_forcing, None, erosion_total)
         if adaptive:
             # the stock per-pass update with no ice: the move d = F - x is 0,
             # so w grows (never shrinks) and d_prev becomes 0
@@ -743,9 +706,8 @@ def _run_loop_fluvial(cfg):
         jf += 1
     if bar is not None:
         bar.close()
-    carried = dict(topography=topo, ice_thickness=H, flexure_column=None,
-                   regime_s=None, regime_icy=None, regime_s_conf=None,
-                   regime_s_datum=None)
+    carried = dict(topography=topo, ice_thickness=H,
+                   base_level=np.nan_to_num(bl_prev).reshape(shape))
     if adaptive:
         carried.update(damping_weight=w_cell, damping_prev_move=d_prev)
     end_state = {k: carried[k] for in_use, fields in RESTART_GROUPS.values()

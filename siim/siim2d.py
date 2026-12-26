@@ -12,12 +12,12 @@ from types import SimpleNamespace
 # gate: persistence records the producing version from the package's single source.
 from . import __version__ as _SIIM_VERSION
 from . import constants as _constants
-from ._core.toe import thin_ice_phi as _thin_ice_phi
 from .constants import check_range as _check_range
 from .constants import (GRAVITY, KT, RHO_ICE, derive_coulomb,
                         derive_power)
-from .analytical import analytical_steady_state_solution
+from .analytical.steady_state import steady_state_reference
 from ._output import output_path
+from .forcing import _check_topography, _read_topography, _uniform_step
 from .plotting import siim_plotter
 from ._core.outputs import _donor_lists, _sanitized_receivers, _trunk_donors, _trunk_nodes
 from ._core import driver as _driver
@@ -29,8 +29,7 @@ from ._core.router import (DONOR_FIRST_ROUTERS as _DONOR_FIRST_ROUTERS,
                            check_inner_loop_config as _check_inner_loop_config,
                            check_routing_filter_config
                            as _check_routing_filter_config,
-                           check_overtopping_config as _check_overtopping_config,
-                           resolve_trunk_dip_k as _resolve_trunk_dip_k)
+                           check_overtopping_config as _check_overtopping_config)
 from ._core.regime import check_regime_grid as _check_regime_grid
 from ._core import threads as _threads
 from ._core.solvers import ice_speeds
@@ -49,15 +48,50 @@ _SAVE_REQUIRED_KEYS = frozenset({
     "save_format", "schema_version", "siim_version", "model_identity",
     "_user_params", "ds_out",
 })
-# Parameters this version removed, each with what to use instead: passing one
-# raises (set_and_check_parameters); a saved model carrying one loads without
-# it, with a warning (load).
+# Removed parameters, each with what to use instead: passing one raises
+# (set_and_check_parameters). A saved model carrying one loads without it; if
+# it was switched on, load() warns and the loaded model refuses to run again
+# (_removed_options_on).
 _REMOVED_PARAMS = {
     'routing_relax': (
         "modes B, C and D damp the ice itself (inner_damping; modes B and C "
         "run undamped by default, mode D "
         f"{_constants.MODE_D_INNER_DAMPING!r}); drop the key"),
+    'router_backend': "'inhouse_d8' was its only value; drop the key",
+    'numerics_backend': "'inhouse' was its only value; drop the key",
+    'trunk_surface': (
+        "the router takes the ice surface itself, which has been every mode's "
+        "default since 0.11.0; drop the key"),
+    'trunk_dip_k': "it was trunk_surface's dip; drop the key",
+    'toe_slope_correction_2d': (
+        "the 2D models take the uncorrected step at a terminus, which was the "
+        "default; drop the key (the 1D model keeps toe_slope_correction)"),
+    'footprint_from_H': (
+        "the below-ELA ablation footprint takes the Hack width (width_hack_k, "
+        "width_hack_p), which was the default; drop the key"),
+    'footprint_width_factor': (
+        "scale width_hack_k instead (the footprint was "
+        "footprint_width_factor*width_hack_k*A**width_hack_p)"),
 }
+# The setting under which a removed parameter changed nothing, where that is
+# not simply a falsy one.
+_REMOVED_INERT = {'router_backend': 'inhouse_d8', 'numerics_backend': 'inhouse',
+                  'footprint_width_factor': 1.0}
+
+
+def _removed_options_on(params, version):
+    """The removed parameters a run saved by siim ``version`` had switched on,
+    with their values: this version cannot reproduce that run."""
+    on = {k: params[k] for k in _REMOVED_PARAMS
+          if params.get(k) and params[k] != _REMOVED_INERT.get(k)}
+    if params.get('trunk_surface') is None and version.startswith(('0.9.', '0.10.')):
+        # before 0.11.0 mode C (mode B with the carve) had it on by default
+        mode = _constants.normalize_mode(params.get('mode', _constants.DEFAULT_MODE_2D))
+        if mode == 'C' or (mode == 'B' and params.get('carve_width')):
+            on['trunk_surface'] = True
+    if 'trunk_surface' not in on:
+        on.pop('trunk_dip_k', None)        # read by the trunk surface alone
+    return on
 
 
 _BOUNDARY_KINDS = ('fixed_value', 'core', 'looped')
@@ -169,38 +203,13 @@ def _load_initial_topography(src):
         the input was already an ndarray (caller keeps user nx/ny/Lx/Ly).
     """
     if isinstance(src, np.ndarray):
-        return np.asarray(src, dtype=float), None
+        return _check_topography(src), None
 
-    import pandas as pd
-
-    if isinstance(src, (str, Path)):
-        df = pd.read_csv(src)
-    elif isinstance(src, pd.DataFrame):
-        df = src
-    else:
-        raise TypeError(
-            f"initial_topography must be an ndarray, pandas DataFrame, or "
-            f"CSV filename; got {type(src).__name__}")
-
-    needed = {'x', 'y', 'topography__elevation'}
-    missing = needed - set(df.columns)
-    if missing:
-        raise ValueError(
-            f"initial_topography source missing column(s): {sorted(missing)}")
-
-    if 'time' in df.columns:
-        df = df[df['time'] == df['time'].max()]
+    df = _read_topography(src, ('x', 'y'))
 
     x_uniq = np.sort(df['x'].unique())
     y_uniq = np.sort(df['y'].unique())
     nx, ny = len(x_uniq), len(y_uniq)
-
-    def _uniform_step(arr, name):
-        diffs = np.diff(arr)
-        if not np.allclose(diffs, diffs[0]):
-            raise ValueError(
-                f"initial_topography {name} coordinates are not uniformly spaced")
-        return float(diffs[0])
 
     dx = _uniform_step(x_uniq, 'x')
     dy = _uniform_step(y_uniq, 'y')
@@ -212,10 +221,7 @@ def _load_initial_topography(src):
         raise ValueError(
             f"initial_topography is not on a regular (y, x) grid: "
             f"pivot shape {arr.shape}, expected ({ny}, {nx})")
-    if not np.all(np.isfinite(arr)):
-        raise ValueError("initial_topography contains NaN — grid has gaps")
-
-    return arr, dict(nx=nx, ny=ny, Lx=(nx - 1) * dx, Ly=(ny - 1) * dy)
+    return _check_topography(arr), dict(nx=nx, ny=ny, Lx=(nx - 1) * dx, Ly=(ny - 1) * dy)
 
 
 def _ibc_from_border_status(border_status):
@@ -280,11 +286,12 @@ class siim:
         self.set_and_check_parameters(user_params if state is None
                                       else dict(user_params, state=state))
         self._end_state = None          # what restart_state() returns, set by an in-house run
+        self._removed_on = {}           # removed options a loaded run had on, set by load()
 
         # Standalone analytical (siim.analytical.analytical_steady_state_solution).
         # Constructed from a curated subset of user_params; see _analytical_user_params.
-        # None on a non-eroding bed (ce or Ko = 0; see _build_analytical).
-        self.analytical = self._build_analytical(
+        # None where the run has no steady state.
+        self.analytical = steady_state_reference(
             self._analytical_user_params(user_params)
         )
         if self.analytical is None:
@@ -307,14 +314,12 @@ class siim:
 
         self.plot = siim_plotter(self)
 
-    def _build_analytical(self, params):
-        """The 1D analytical steady-state reference, or None when ``ce`` or
-        ``Ko`` is 0: that steady state balances uplift against glacial and
-        fluvial erosion and divides by both, so a non-eroding (frozen) bed has
-        none to build. The run itself accepts 0 (no erosion)."""
-        if self.ce == 0 or self.Ko == 0:
-            return None
-        return analytical_steady_state_solution(params)
+    def __getattr__(self, name):
+        """Reached only for a missing attribute: an output asked for before the
+        run says so, whichever method or plot asked."""
+        if (name.endswith('_out') or name == 'output_times') and 'ds_out' not in self.__dict__:
+            raise AttributeError(f"no simulation output (no {name!r}): call run() first")
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
 
     def _analytical_user_params(self, user_params):
         """Filter user_params down to keys the standalone analytical accepts and
@@ -448,16 +453,6 @@ class siim:
             # constants.WIDTH_HACK_K / WIDTH_HACK_P.
             "width_hack_k": _constants.WIDTH_HACK_K,
             "width_hack_p": _constants.WIDTH_HACK_P,
-            # EXPERIMENTAL, standalone driver only (default off): siim1d's toe
-            # slope correction per routing edge (constants.TOE_SLOPE_CORRECTION_2D).
-            "toe_slope_correction_2d": _constants.TOE_SLOPE_CORRECTION_2D,
-            # EXPERIMENTAL, standalone driver only (default off / 1.0): the
-            # below-ELA ablation footprint width from the ice, alpha_g*H, in
-            # place of the Hack width (constants.FOOTPRINT_FROM_H), and a factor
-            # on the footprint width alone, either form
-            # (constants.FOOTPRINT_WIDTH_FACTOR).
-            "footprint_from_H": _constants.FOOTPRINT_FROM_H,
-            "footprint_width_factor": _constants.FOOTPRINT_WIDTH_FACTOR,
 
             # Flow routing: 'single' (D8 single-flow, default), 'infinite'
             # (Tarboton 1997 D-infinity) or 'multiple' (multiple-flow-direction);
@@ -482,8 +477,8 @@ class siim:
             #   the gamma effective-slope normalisation turned on so the
             #   thickness closure and the eroders still see |grad zs|. Built for
             #   the ice-sheet regime, where D8/D-inf make the flow graph a step
-            #   function of the surface; runs in valleys too (mode C, the carve
-            #   and the trunk surface; dip per resolve_trunk_dip_k). REQUIRES
+            #   function of the surface; runs in valleys too (mode C and the
+            #   carve). REQUIRES
             #   mode 'B' or 'C', a transect closure_flux and dx == dy (each
             #   raises otherwise). An unset `parallel_erode` then follows the
             #   threading layer, on under TBB alone (MFD raises the
@@ -512,22 +507,6 @@ class siim:
             # construction). See constants.MFD_GAMMA_FLOOR and
             # docs/dev/dinf_slope_normalisation.md.
             "slope_normalise": None,
-
-            # Single-flow routing backend (see constants.ROUTER_DEFAULT).
-            # 'inhouse_d8' = siim's numba D8 fill-then-route
-            # (_core.step.route_d8) — the only accepted value since the 0.9.1
-            # standalone flip; the param is the router-contract plug point
-            # for future backends. Only affects
-            # flow_routing='single' (the D-inf directions + mask + basin are
-            # in-house on the same contract).
-            "router_backend": _constants.ROUTER_DEFAULT,
-
-            # Numerics backend for flexure + hillslope diffusion (see
-            # constants.NUMERICS_BACKEND). 'inhouse' = siim's own scipy.fft
-            # plate solve + numba ADI diffuser — the only accepted value since
-            # the 0.9.1 standalone flip. Does not affect routing (a separate
-            # axis).
-            "numerics_backend": _constants.NUMERICS_BACKEND,
 
             # Surface-evolution mode (works under both routings).
             #   'A' — track the ice surface as state; H is solved from the local
@@ -582,19 +561,6 @@ class siim:
             # wrap-pads along looped axes (nearest periodic image; exact).
             "carve_width": None,
             "widening_rate": _constants.DEFAULT_WIDENING_RATE,
-            # Fabricated trunk-surface routing (mode B/C). Route on
-            # a fabricated ice surface with a linear cross-valley dip toward the
-            # centerline, so flow CONVERGES onto the trunk chain and its raw flux
-            # is the full cross-section. The V builds the router graph ONLY
-            # (FIREWALL: see siim._core.driver). See
-            # ``docs/dev/trunk_surface_routing.md``.
-            # Knob: trunk_dip_k — None (default) is router-derived, see
-            # _core.router.resolve_trunk_dip_k.
-            # Default None = the mode-C STANDARD (resolved after mode
-            # normalization): OFF in every mode since 0.11.0
-            # (constants.MODE_C_TRUNK_SURFACE). An explicit True/False wins.
-            "trunk_surface": None,
-            "trunk_dip_k": None,
             # EXPERIMENTAL (branch closure-transect-flux): which ice flux the
             # thickness closure + erosion laws see. 'cell' = the cell's own
             # routed flux; 'transect' = the routed flux crossing
@@ -684,9 +650,10 @@ class siim:
             # mode D's sheet cells) —
             # i.e. true glacial isostatic adjustment: ice loading +
             # erosional/tectonic unloading + elastic rebound. Hillslope diffusion
-            # of the ice surface is deliberately left out of the load (an accepted
-            # small approximation — a near-conservative redistribution of the ice
-            # surface, not rock unloading).
+            # (of the bed in modes B to D, of the ice surface in mode A) is left out
+            # of the load: it moves rock between neighbouring cells, and what it
+            # takes off the grid is small (0.02 % of the denudation at D = 1e-3,
+            # 0.2 % at 1e-2, on 500 m cells).
             "flexure": False,
             # Include the ice load in flexure (true GIA). False = erosional/tectonic
             # unloading only (the pre-GIA behaviour; isolate the ice contribution or
@@ -775,7 +742,6 @@ class siim:
             for key, value in (
                     ('routing_filter_factor', _constants.MODE_D_ROUTING_FILTER_FACTOR),
                     ('flow_routing', _constants.MODE_D_FLOW_ROUTING),
-                    ('trunk_surface', _constants.MODE_D_TRUNK_SURFACE),
                     ('channel_bed_bar', _constants.REGIME_BED_BAR)):
                 if user_params.get(key) is None:
                     setattr(params, key, value)
@@ -840,6 +806,8 @@ class siim:
                       f"dx={params.Lx/(params.nx-1):.0f} m, "
                       f"dy={params.Ly/(params.ny-1):.0f} m")
 
+        _constants.check_parameters(params, _constants.SLIDING_LAWS)
+
         # 2D grid
         self.grid_nx = params.nx
         self.grid_ny = params.ny
@@ -850,21 +818,12 @@ class siim:
         # interior node (audit #40)
         if not (self.grid_nx >= 3 and self.grid_ny >= 3):
             raise ValueError(f"nx and ny must be >= 3, got nx={self.grid_nx}, ny={self.grid_ny}")
-        _check_range('Lx', self.Lx, 0.0)
-        _check_range('Ly', self.Ly, 0.0)
 
         # time
         self.to = params.to
         self.T = params.T
         self.nt = params.nt
         self.nt_out = params.nt_out
-        # The clock needs one step at least and must run forward (audit #3, #4,
-        # #40): nt = 1 ran zero steps and died in run() on a KeyError, T == to
-        # made every erosion rate 0/0, and T < to integrated on a negative dt.
-        if not self.nt >= 2:
-            raise ValueError(f"nt must be >= 2 (one step at least), got nt={self.nt}")
-        if not (np.isfinite(self.to) and np.isfinite(self.T) and self.T > self.to):
-            raise ValueError(f"T must be finite and later than to, got to={self.to}, T={self.T}")
         # nt_out > nt is a degenerate output cadence: out_idx would carry
         # duplicate master steps, which xsimlab silently left as NaN frames
         # (and the in-house driver would fill with duplicated data) — reject it
@@ -898,7 +857,6 @@ class siim:
                 self._P_series = P_arr
                 self.P = P_arr.mean()  # scalar for the analytical/zT reference
             elif P_arr.shape == (self.grid_ny, self.grid_nx):
-                _check_range('P', P_arr, 0.0, inclusive=True)
                 self._P_field = P_arr
                 self.P = float(P_arr.mean())
             else:
@@ -936,7 +894,6 @@ class siim:
         self.flotation_gate = bool(params.flotation_gate)
         # Flotation-ramp width gamma (0 = hard binary gate, bit-for-bit).
         self.flotation_ramp = float(params.flotation_ramp)
-        _check_range('flotation_ramp (gamma)', self.flotation_ramp, 0.0, inclusive=True)
         # Mode-B parallel-eroder toggle (bit-for-bit; default constants.PARALLEL_ERODE).
         self.parallel_erode = bool(params.parallel_erode)
         if not isinstance(params.warm_start, (bool, np.bool_)):
@@ -965,13 +922,11 @@ class siim:
         # (ny, nx) field: a beta field's spatial mean is self.beta, the reference; beta_abl has no reference role.
         self._beta_field = None
         self.beta = params.beta
-        _check_range('beta', self.beta, 0.0)   # every zELA/zT conversion divides by it (audit #41)
         if np.ndim(self.beta) != 0:
             self._beta_field = self._start_array('beta', self.beta)
             self.beta = float(self._beta_field.mean())
         self.beta_abl = params.beta_abl
         if self.beta_abl is not None:
-            _check_range('beta_abl', self.beta_abl, 0.0)
             if np.ndim(self.beta_abl) != 0:
                 self.beta_abl = self._start_array('beta_abl', self.beta_abl)
         zT_given = params.zELA is None and params.zT is not None
@@ -984,7 +939,7 @@ class siim:
                                  f"got shape {np.shape(params.zT)}")
             if fields and self._P_series is not None:   # lazy: refused, not built; upgrade path: divide by the field below
                 raise ValueError("a beta field with zT and a P series is not supported: give zELA instead")
-            self.zELA = params.zT - self._P_static / self._beta_static
+            self.zELA = np.subtract(params.zT, self._P_static / self._beta_static)   # zT may be a list
         else:
             self.zELA = params.zELA
 
@@ -1088,26 +1043,8 @@ class siim:
         self.sliding_law = params.sliding_law
         self.ce = params.ce
         self.tau_c = params.tau_c
-        # 0 divided by zero at construction and < 0 ran silently (audit #8)
-        _check_range('lambda_p', self.lambda_p, 0.0)
-        _check_range('lambda_c', self.lambda_c, 0.0)
-        _check_range('tau_c', self.tau_c, 0.0)
         self.width_hack_k = float(params.width_hack_k)
         self.width_hack_p = float(params.width_hack_p)
-        if not isinstance(params.toe_slope_correction_2d, (bool, np.bool_)):
-            raise ValueError("toe_slope_correction_2d must be True or False, got "
-                             f"{params.toe_slope_correction_2d!r}")
-        self.toe_slope_correction_2d = bool(params.toe_slope_correction_2d)
-        if not isinstance(params.footprint_from_H, (bool, np.bool_)):
-            raise ValueError("footprint_from_H must be True or False, got "
-                             f"{params.footprint_from_H!r}")
-        self.footprint_from_H = bool(params.footprint_from_H)
-        if (isinstance(params.footprint_width_factor, (bool, np.bool_))
-                or np.ndim(params.footprint_width_factor) != 0):
-            raise ValueError("footprint_width_factor must be a scalar, got "
-                             f"{params.footprint_width_factor!r}")
-        _check_range('footprint_width_factor', params.footprint_width_factor, 0.0)
-        self.footprint_width_factor = float(params.footprint_width_factor)
         self.flow_routing = _constants.normalize_flow_routing(params.flow_routing)
         # MFD spreading exponent (inert under 'single' / 'dinf'; validated
         # always, so a typo is loud rather than silently ignored). Mode D runs
@@ -1121,20 +1058,6 @@ class siim:
                 f"flow_routing={params.flow_routing!r}.")
         self.mfd_exponent = _constants.resolve_mfd_exponent(params.mfd_exponent,
                                                             finite=self.regime_switch)
-        if params.router_backend != 'inhouse_d8':
-            raise ValueError(
-                f"router_backend must be 'inhouse_d8' (the retired 'fortran' "
-                f"SFR was removed at the 0.9.1 standalone flip), "
-                f"got {params.router_backend!r}"
-            )
-        self.router_backend = params.router_backend
-        if params.numerics_backend != 'inhouse':
-            raise ValueError(
-                f"numerics_backend must be 'inhouse' (the retired 'fortran' "
-                f"flexure/diffusion was removed at the 0.9.1 standalone flip), "
-                f"got {params.numerics_backend!r}"
-            )
-        self.numerics_backend = params.numerics_backend
         self.k = params.k                          # accumulation shape exponent (analytical only)
 
         # Mode A / B (both routings).
@@ -1155,12 +1078,7 @@ class siim:
             self.mode = 'B'
 
         # Optional H diffusivity (mode B only in 2D; None disables — see m17).
-        if params.H_diffusivity is None:
-            self.H_diffusivity = None
-        else:
-            D_H = float(params.H_diffusivity)
-            _check_range('H_diffusivity', D_H, 0.0, inclusive=True)
-            self.H_diffusivity = D_H
+        self.H_diffusivity = None if params.H_diffusivity is None else float(params.H_diffusivity)
         # raw; resolved per-cell/per-step by _make_border_bed_uplift()
         self.border_bed_uplift = params.border_bed_uplift
         # carve_width default (None) resolves to OFF: carving is OPT-IN, reached
@@ -1180,26 +1098,6 @@ class siim:
         # validate now (fail-fast at construction); the fastscape process
         # converts widening_rate (eta) to the internal (1 + eta) factor.
         self.widening_factor = _constants.widening_factor_from_rate(self.widening_rate)
-        # --- Mode-C standard defaults -------------------------------------------
-        # Mode C (mode B + sub-grid carve — the flagship carved mode) resolves its
-        # unset trunk_surface sentinel (None) to the mode-C standard
-        # (constants.mode_c_standard, shared with the fastscape facade): OFF
-        # since 0.11.0, as for plain mode B and mode A. An EXPLICIT
-        # user value (not None) always wins. widening_rate has no sentinel — its
-        # constants default (DEFAULT_WIDENING_RATE) is the mode-C standard and is a no-op
-        # wherever carve is off; mode D's (MODE_D_WIDENING_RATE) is set with its defaults above. Resolved here, after carve_width is finalized (line above).
-        if params.trunk_surface is None:
-            params.trunk_surface = _constants.mode_c_standard(
-                self.mode == 'B' and self.carve_width)
-        # Fabricated trunk-surface routing (mode B/C only). Routes on a
-        # fabricated ice surface so trunk flow converges to the centerline
-        # (raw flux there = full cross-section).
-        self.trunk_surface = bool(params.trunk_surface)
-        self.trunk_dip_k = _resolve_trunk_dip_k(params.trunk_dip_k,
-                                                self.flow_routing)
-        if self.trunk_surface and self.mode != 'B':
-            raise ValueError("trunk_surface=True requires mode='B' "
-                             "(mode A reconstructs the bed; no trunk to converge).")
         # Within-step damped iteration (mode B/C). Validated AFTER the mode
         # resolution above; single-sourced in _core.router so the fastscape
         # facade raises the same errors.
@@ -1250,15 +1148,14 @@ class siim:
             raise ValueError(f"overtopping_router must be True or False, got {params.overtopping_router!r}")
         self.routing_filter_factor = _check_routing_filter_config(
             params.routing_filter_factor, mode=self.mode,
-            trunk_surface=self.trunk_surface, dx=dx, dy=dy,
-            regime_switch=self.regime_switch,
+            dx=dx, dy=dy,
             overtopping_router=bool(params.overtopping_router))   # np.True_ too, as the check below accepts
         # The overtopping-gated router surface: its resolved knobs, or None (off).
         self.overtopping_router = _check_overtopping_config(
             params.overtopping_router, params.overtopping_sigma,
             params.overtopping_sigma_sheet, params.overtopping_radius,
             params.overtopping_band, mode=self.mode,
-            trunk_surface=self.trunk_surface, dx=dx, dy=dy,
+            dx=dx, dy=dy,
             ny=self.grid_ny, nx=self.grid_nx)
         # closure_flux (EXPERIMENTAL): 'cell' | 'transect' | 'transect_min'; the
         # None sentinel resolves per mode (transect_min for B/C, cell for A).
@@ -1297,9 +1194,6 @@ class siim:
         # hc_over_H: the run's channel-floor datum (per mode: docs/guides/parameter_reference.md).
         self.hc_over_H = (float(_constants.HC_OVER_H) if params.hc_over_H is None
                           else float(params.hc_over_H))
-        if not (np.isfinite(self.hc_over_H) and self.hc_over_H > 0.0):
-            raise ValueError("hc_over_H must be finite and > 0, got "
-                             f"{params.hc_over_H!r}.")
 
         # Physical constants needed for the per-law dispatch
         self.kt = KT
@@ -1318,9 +1212,6 @@ class siim:
                 "Both 'nu' and 'ell' were provided; 'ell' takes precedence and "
                 "'nu' is ignored (re-derived from ell by the sliding-law relations).",
                 UserWarning, stacklevel=2)
-        # the exponent the law is derived from; nu and ell share its sign (audit #8)
-        exponent = 'ell' if params.ell is not None else 'nu'
-        _check_range(exponent, getattr(params, exponent), 0.0)
         if self.sliding_law == 'coulomb':
             c = derive_coulomb(self.ce, self.alpha_g, self.tau_c,
                                self.rho_g, self.g,
@@ -1342,18 +1233,9 @@ class siim:
                     UserWarning, stacklevel=2)
             self.mu = params.mu
             self.phi = self.mu / self.nu
-        if self.toe_slope_correction_2d:
-            # the toe factor needs phi_t < 1 (phi_t = 1 divides 0/0; above 1
-            # the bare-edge factor turns negative and the mode-B walk drops H)
-            if _thin_ice_phi(self.sliding_law, self.mu / self.nu) >= 1.0:
-                raise ValueError(
-                    "toe_slope_correction_2d needs the law's thin-ice exponent "
-                    "phi_t < 1; the effective-exponent law gives phi_t = mu/nu "
-                    f"= {self.mu / self.nu:g}.")
 
         # hillslope + run config
         self.D = params.D
-        _check_range('D', self.D, 0.0, inclusive=True)   # < 0 anti-diffused, NaN spread (audit #29, #38)
         self.boundary_status = params.boundary_status   # checked 4-list (_check_boundary_status)
         self.initial_max_elevation = params.initial_max_elevation
         self.noise_amplitude = params.noise_amplitude
@@ -1394,8 +1276,6 @@ class siim:
                                  "(only lithos_density may be an (ny, nx) field)")
 
         self.coulomb_clamp = params.coulomb_clamp
-        # >= 1 zeroed the ice everywhere; < 0 let phi pass the yield pole (audit #8)
-        _check_range('coulomb_clamp', self.coulomb_clamp, 0.0, hi=1.0)
 
         # The start state (restart_state documents it), resolved once here, when
         # the mode and the grid are: None (cold), {'ice_thickness': H} or a
@@ -1432,17 +1312,35 @@ class siim:
                 ("mode B", self.mode == 'B' and not self.regime_switch),
                 ("no carve", not self.carve_width),
                 ("flow_routing='single'", self.flow_routing == 'single'),
-                ("no trunk_surface", not self.trunk_surface),
                 ("no overtopping_router", self.overtopping_router is None),
                 ("no routing filter", not self.routing_filter_factor),
                 ("no flexure", not self.flexure),
-                ("no toe_slope_correction_2d or footprint_from_H",
-                 not self.toe_slope_correction_2d and not self.footprint_from_H),
                 ("no save_closure_pair", not self.save_closure_pair),
                 ("a scalar zELA", self._zELA_series is None and self._zELA_field is None),
                 ("no H_diffusivity", not self.H_diffusivity)) if not ok]
             if missing:
                 raise ValueError(f"fluvial_only needs {', '.join(missing)}")
+
+        # ds_out's siim_parameters: the values this run uses, as parameters that
+        # rebuild it. None is left where another entry sets the value (zELA with
+        # zT, mu and ell with nu, or nu with ell, beta_abl with beta).
+        used = self._parameters_used = dict(
+            vars(params), m=self.m, lambda_c=self.lambda_c, hc_over_H=self.hc_over_H,
+            mfd_exponent=self.mfd_exponent, slope_normalise=self.slope_normalise,
+            inner_damping=self.inner_damping)
+        if params.zELA is None and params.zT is None:
+            used['zELA'] = self.zELA
+        if params.P is None:
+            used['P'] = self.P
+        if params.ell is not None:
+            used['nu'] = None
+        if self.overtopping_router is not None:
+            used.update({f'overtopping_{k}': getattr(self.overtopping_router, k)
+                         for k in ('sigma', 'sigma_sheet', 'radius', 'band')})
+        if isinstance(user_params.get('initial_topography'), (str, Path)):
+            used['initial_topography'] = user_params['initial_topography']
+        if params.state is not None:
+            used['state'] = 'a restart_state(), not stored here'
 
     def _start_array(self, name, value, dtype=np.float64):
         """``value`` as an (ny, nx) array of ``dtype``, or a ValueError naming it."""
@@ -1493,7 +1391,18 @@ class siim:
                 if dtype is not np.bool_:
                     _check_range(name, checked[k], lo, inclusive=True, hi=hi,
                                  hi_inclusive=True)
+        if self.mode == 'B' and 'base_level' not in checked and self._bl_falls():
+            warnings.warn(
+                "state carries no base level (it was made by siim before 0.13.0), and "
+                "bl falls during this run: the fall is measured from this run's first "
+                "bl, so outlets that stand above it stay where they are.", stacklevel=4)
         return checked
+
+    def _bl_falls(self):
+        """Whether base level falls at some step of this run, on any side
+        (steps at -inf, no water, aside)."""
+        series = [self._bl_series] + [s[1] for s in self._bl_sides or () if s is not None]
+        return any(s is not None and np.any(np.diff(s[np.isfinite(s)]) < 0.0) for s in series)
 
     @property
     def run_id(self):
@@ -1512,7 +1421,7 @@ class siim:
         new_user = {**self._user_params, "xo": xo, "k_h": k_h, "d": d}
         new_params = self._analytical_user_params(new_user)
         new_params["L"] = L  # use the fitted channel length, not Lx
-        self.analytical = self._build_analytical(new_params)
+        self.analytical = steady_state_reference(new_params)
         self.x = None if self.analytical is None else self.analytical.x
 
     def _make_initial_topo(self):
@@ -1615,12 +1524,9 @@ class siim:
             mode='D' if self.regime_switch else self.mode,   # D is refused by name
             carve=self.carve_width,
             routing=self.flow_routing,
-            router_backend=self.router_backend,
             flexure=self.flexure,
             # One tracker serves both reports; output_vars picks what is stored.
             sediment=self.sediment_basin or self.sediment_edge,
-            trunk_surface=self.trunk_surface,
-            numerics_backend=self.numerics_backend,
             # Forwarded so the adapter path REFUSES the standalone-only sheet
             # knobs instead of silently dropping them (the xsimlab process graph
             # has neither a second-routing seam nor a filtered-surface seam).
@@ -1649,6 +1555,11 @@ class siim:
         ``ds_out`` (bit-for-bit on the same backend). ``hooks`` (an xsimlab
         ``RuntimeHook``) is honored ONLY by the xsimlab driver — the standalone
         driver drops it (OQ-2)."""
+        if self._removed_on:
+            raise RuntimeError(
+                f"This loaded model was run with {', '.join(self._removed_on)}, which "
+                "this version removed, so a new run would be a different model. For "
+                "one with this version's rules, build it: siim(m._user_params).")
         # Invalidate the profile-channel cache the plotting layer actually reads
         # (plotting/profiles.py::_get_channel), so a re-run re-extracts instead
         # of re-plotting the previous run's channel.
@@ -1662,6 +1573,8 @@ class siim:
             self._run_xsimlab(hooks)
         else:
             raise ValueError(f"driver must be 'inhouse' or 'xsimlab', got {driver!r}")
+        _outputs.describe(self.ds_out, self._mode_label, type(self).__name__, _SIIM_VERSION,
+                          self._parameters_used)
         self._unpack_outputs()
 
     def _run_xsimlab(self, hooks):
@@ -1699,17 +1612,6 @@ class siim:
             raise NotImplementedError(
                 "fluvial_only is in-house-driver only: the xsimlab adapter "
                 "does not implement it. Run with driver='inhouse' (the default).")
-        if self.toe_slope_correction_2d:
-            raise NotImplementedError(
-                "toe_slope_correction_2d is an EXPERIMENTAL in-house-driver "
-                "option: the xsimlab adapter does not implement it. Run with "
-                "driver='inhouse' (the default).")
-        if (self.footprint_from_H
-                or self.footprint_width_factor != _constants.FOOTPRINT_WIDTH_FACTOR):
-            raise NotImplementedError(
-                "footprint_from_H and footprint_width_factor are EXPERIMENTAL "
-                "in-house-driver options: the xsimlab adapter does not "
-                "implement them. Run with driver='inhouse' (the default).")
         import xsimlab as xs
         from fastscape.models import basic_model
         # Drop the stock spl/drainage slots; the renamed glacial_spl / glacial_flow
@@ -1777,9 +1679,6 @@ class siim:
             'glacial_spl__ice_thickness': np.zeros((self.grid_ny, self.grid_nx)),
         }
         input_vars.update(self._forcing_input_vars())
-        if self.trunk_surface:
-            # The trunk-surface provider (surf2erode slot) owns the dip knob.
-            input_vars['surf2erode__trunk_dip_k'] = self.trunk_dip_k
         if self.sediment_basin or self.sediment_edge:
             # The tracker skips the per-node running integral nothing stores
             # (the driver gates the same add on cfg.sediment).
@@ -1790,7 +1689,6 @@ class siim:
                 'flexure__asthen_density': self.asthen_density,
                 'flexure__e_thickness': self.e_thickness,
                 'flexure__ice_load': self.ice_load,
-                'flexure__numerics_backend': self.numerics_backend,
             })
 
         with warnings.catch_warnings():
@@ -1851,12 +1749,10 @@ class siim:
         cfg = self._build_driver_config()
         # Fully framework-free numba D8 / D-inf producer (S4).
         from ._core.router import InhouseRouter
-        router = InhouseRouter([self.grid_ny, self.grid_nx],
-                               self.boundary_status, self.flow_routing,
-                               cfg.dx, cfg.dy, self.mfd_exponent)
-        with router as route:
-            cfg.route = route
-            buffers, end_state = _driver.run_loop(cfg)
+        cfg.route = InhouseRouter([self.grid_ny, self.grid_nx],
+                                  self.boundary_status, self.flow_routing,
+                                  cfg.dx, cfg.dy, self.mfd_exponent)
+        buffers, end_state = _driver.run_loop(cfg)
         self._end_state = dict(mode=self._mode_label, grid=self._grid_label,
                                boundary_status=list(self.boundary_status),
                                time=float(self.t[-1]), **end_state)
@@ -1952,7 +1848,7 @@ class siim:
             t_out=self.t[out_idx], progress_bar=self.progress_bar,
             # mode / flags
             mode=self.mode, carve=self.carve_width,
-            trunk_surface=self.trunk_surface, flexure=self.flexure,
+            flexure=self.flexure,
             sediment=self.sediment_basin, sediment_edge=self.sediment_edge,
             save_closure_pair=self.save_closure_pair,
             # law record
@@ -1961,9 +1857,6 @@ class siim:
             # physics knobs
             beta=self._beta_static, beta_abl=self.beta_abl, width_hack_k=self.width_hack_k,
             width_hack_p=self.width_hack_p, D=self.D,
-            toe_slope_correction_2d=self.toe_slope_correction_2d,
-            footprint_from_H=self.footprint_from_H,
-            footprint_width_factor=self.footprint_width_factor,
             flotation_gate=self.flotation_gate, flotation_ramp=self.flotation_ramp,
             parallel_erode=self.parallel_erode, warm_start=self.warm_start,
             fluvial_only=self.fluvial_only,
@@ -1977,8 +1870,6 @@ class siim:
             channel_bed_bar=self.channel_bed_bar,
             closure_flux=self.closure_flux,
             slope_normalise=self.slope_normalise,
-            trunk_dip_k=self.trunk_dip_k,
-            trunk_dip_floor=_constants.TRUNK_DIP_FLOOR,
             # flexure params
             lithos_density=self.lithos_density, asthen_density=self.asthen_density,
             e_thickness=self.e_thickness, ice_load=self.ice_load,
@@ -1995,7 +1886,7 @@ class siim:
             # the start (set_and_check_parameters): a state's topography, when it
             # has one, replaces the initial surface whole (no relief, no noise)
             initial_state=self._start_state,
-            route=None,   # set inside the InhouseRouter context in _run_inhouse
+            route=None,   # set in _run_inhouse
         )
 
     def _unpack_outputs(self):
@@ -2113,7 +2004,9 @@ class siim:
         under ``flexure=True``, the adaptive damping's per-cell weight and
         previous move (``inner_damping`` an adaptive preset, mode D's
         default), mode D's relaxed channel/sheet state and the icy mask it was
-        read on, plus the ``mode``, the ``grid`` (ny, nx, Ly, Lx), the
+        read on, the last finite base level in modes B, C and D (a falling
+        ``bl`` moves the outlets that stood at it), plus the ``mode``, the
+        ``grid`` (ny, nx, Ly, Lx), the
         ``boundary_status`` and the ``time`` it ended at. Pass it back as the
         ``state`` parameter::
 
@@ -2166,7 +2059,7 @@ class siim:
         it was made on) and cannot be combined with ``state``; everything else
         starts cold, as above. Where the run carries nothing else (no adaptive
         damping: ``inner_damping='omega'`` at any ``inner_relax`` and
-        ``inner_passes``; no plate; not mode D), the end bed and ``H`` are the
+        ``inner_passes``; no plate; not mode D; ``bl`` not falling), the end bed and ``H`` are the
         whole state and this restart is exact too. Otherwise it is
         approximate: on the 100 x 50 km benchmark case (mode C, multiple flow)
         the ice volume stayed within 0.01 % of the continued run's for 400 kyr
@@ -2207,7 +2100,7 @@ class siim:
             'schema_version': _SAVE_SCHEMA_VERSION,
             'siim_version': _SIIM_VERSION,
             'model_identity': _model_identity(type(self)),
-            '_user_params': self._user_params,
+            '_user_params': {**self._user_params, **self._removed_on},
             'ds_out': self.ds_out,
         }
 
@@ -2264,20 +2157,18 @@ class siim:
             warnings.warn(
                 f"{path} was saved by siim {state['siim_version']} and is "
                 f"loaded by siim {_SIIM_VERSION}: its parameters are stored as "
-                "passed, so defaults such as the router-derived trunk_dip_k / "
+                "passed, so defaults such as the router-derived "
                 "slope_normalise are re-resolved from this version's constants.",
                 RuntimeWarning, stacklevel=2)
-        params = dict(state['_user_params'])
-        # a falsy value was the knob's off setting: dropping it changes nothing
-        dropped = [k for k in _REMOVED_PARAMS if params.pop(k, None)]
-        if dropped:
+        params = state['_user_params']
+        removed_on = _removed_options_on(params, state['siim_version'])
+        if removed_on:
             warnings.warn(
-                f"{path} was run with {', '.join(dropped)}, which this version "
-                "removed: its stored outputs load unchanged, but the "
-                "reconstructed model (and any re-run) takes this version's "
-                "defaults in its place (modes B and C undamped, mode D "
-                f"inner_damping={_constants.MODE_D_INNER_DAMPING!r}).", RuntimeWarning, stacklevel=2)
-        model = cls(params)
+                f"{path} was run with {', '.join(removed_on)}, which this version "
+                "removed: its stored outputs load unchanged, but the model cannot "
+                "be run again (run() raises).", RuntimeWarning, stacklevel=2)
+        model = cls({k: v for k, v in params.items() if k not in _REMOVED_PARAMS})
+        model._removed_on = removed_on
         model.ds_out = state['ds_out']
         model._unpack_outputs()
         print(f"Loaded from {path}")

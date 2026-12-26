@@ -1,14 +1,12 @@
 """The in-house flow-routing backend for the standalone driver (S4).
 
 :class:`InhouseRouter` is a per-step callable the driver injects as
-``cfg.route`` (``with router as route:`` context-manager protocol) producing
-the router-contract bundle
+``cfg.route``, producing the router-contract bundle
 (``stack, receivers, nb_receivers, weights, lengths, basin``) with NO fortran /
 xsimlab dependency — the numba D8 single-flow producer (:func:`route_d8`) under
 ``routing='single'``, the Tarboton D-inf producer (:func:`route_dinf`) under
 ``'dinf'`` and the multiple-flow-direction producer (:func:`route_mfd`) under
-``'mfd'``. The standalone default (and, since the 0.9.1 flip, only) backend;
-the retired fortran ``FortranRouter`` counterpart followed the same protocol.
+``'mfd'``. The standalone driver's only backend.
 
 ``numpy``-only; imports only from :mod:`siim._core.step` and
 :mod:`siim.constants`, so the standalone driver stays framework-free. See
@@ -74,9 +72,7 @@ def check_mfd_config(routing, *, mode=None, closure_flux=None, dx=None,
     each caller passes only what it owns (the facade knows the mode, the router
     process knows the grid spacing, the erosion process knows the closure).
 
-    MFD runs in modes B, C and D (mode D accepts no other routing), with the carve and the fabricated trunk
-    surface, whose dip needs k >= 1 for a zero axis leak
-    (:func:`resolve_trunk_dip_k`). It requires:
+    MFD runs in modes B, C and D (mode D accepts no other routing), with the carve. It requires:
 
     * mode 'B' or 'C' — mode A has only the one-cell closure, which the next
       rule excludes;
@@ -111,24 +107,6 @@ def check_mfd_config(routing, *, mode=None, closure_flux=None, dx=None,
                     "a square 8-neighbour stencil")
 
 
-def resolve_trunk_dip_k(value, routing):
-    """Resolve the ``trunk_dip_k`` sentinel and return the dip as a float.
-
-    ``None`` is router-derived: ``constants.TRUNK_DIP_K_MFD`` under ``'mfd'``
-    (the axis leak is zero from k = 1), ``constants.TRUNK_DIP_K`` under
-    ``'single'`` and ``'dinf'``. An explicit value wins and must be a finite
-    float >= 0 (a bool is not one here; 0 is allowed, the un-dipped surface).
-    """
-    if value is None:
-        return float(_constants.TRUNK_DIP_K_MFD if routing == 'mfd'
-                     else _constants.TRUNK_DIP_K)
-    k = float(value)
-    if isinstance(value, (bool, np.bool_)) or not (np.isfinite(k) and k >= 0.0):
-        raise ValueError("trunk_dip_k must be a finite float >= 0 (or None "
-                         f"for the router-derived default), got {value!r}.")
-    return k
-
-
 def check_inner_loop_config(inner_passes, inner_relax, *, mode=None):
     """Validate the within-step damped-iteration knobs and return them coerced
     as ``(int n, float omega)``. Single-sourced (like :func:`check_mfd_config`)
@@ -161,19 +139,14 @@ def check_inner_loop_config(inner_passes, inner_relax, *, mode=None):
 
 
 def check_routing_filter_config(routing_filter_factor, *, mode=None,
-                                trunk_surface=None, dx=None, dy=None,
-                                regime_switch=False, overtopping_router=False):
+                                dx=None, dy=None, overtopping_router=False):
     """Validate the routing-surface spatial filter factor and return it as a
     float. Sibling of :func:`check_inner_loop_config`, single-sourced for the
     same reason; an argument left ``None`` is not checked.
 
     ``f`` is a finite, nonnegative float (a bool is not one here). A positive f
     additionally needs mode 'B' or 'C' (mode A has no reconstructed ice surface
-    to filter), ``trunk_surface=False`` outside mode D (there the fabricated
-    trunk surface is the opposite-regime routing-surface device and the two are
-    never combined; mode D's valley <-> sheet map fades each where the other
-    applies — ``constants.HC_SHEET``),
-    ``overtopping_router`` off (both decide where ice leaves the bed for the
+    to filter), ``overtopping_router`` off (both decide where ice leaves the bed for the
     surface: filtering the overtopping surface would smear the gate's valley
     cells across the divides it holds), and square cells (the window is sized
     in cells from dx alone). Windows wrap
@@ -191,12 +164,6 @@ def check_routing_filter_config(routing_filter_factor, *, mode=None,
         raise ValueError(
             "routing_filter_factor > 0 requires mode 'B' or 'C' (mode 'A' has "
             f"no reconstructed ice surface to filter). Got mode={mode!r}.")
-    if trunk_surface and not regime_switch:
-        raise ValueError(
-            "routing_filter_factor > 0 requires trunk_surface=False (or "
-            "mode='D', which fades each device where the other applies): the "
-            "fabricated trunk surface is the other routing-surface device, "
-            "built for the opposite (valley) regime.")
     if overtopping_router:
         raise ValueError(
             "routing_filter_factor > 0 requires overtopping_router=False: both "
@@ -209,7 +176,7 @@ def check_routing_filter_config(routing_filter_factor, *, mode=None,
 
 
 def check_overtopping_config(on, sigma=None, sigma_sheet=None, radius=None,
-                             band=None, *, mode, trunk_surface, dx, dy, ny, nx):
+                             band=None, *, mode, dx, dy, ny, nx):
     """Validate the overtopping-gated router's switch and knobs
     (``constants.OVERTOPPING_*``; ``None`` = the default) and resolve them on
     the ``ny`` x ``nx`` grid of cell size ``dx``: a namespace of the lengths
@@ -229,10 +196,6 @@ def check_overtopping_config(on, sigma=None, sigma_sheet=None, radius=None,
     if mode != 'B':
         raise ValueError("overtopping_router=True requires mode 'B', 'C' or 'D' "
                          f"(mode 'A' routes on its own surface), got mode={mode!r}.")
-    if trunk_surface:
-        raise ValueError("overtopping_router=True requires trunk_surface=False: "
-                         "both build the router's surface, and the overtopping "
-                         "surface would replace the fabricated V.")
     _require_square("overtopping_router=True", dx, dy,
                     "its lengths are taken in cells of dx")
 
@@ -305,13 +268,11 @@ class InhouseRouter:
     Produces, per step, the router-contract bundle via the in-house D8
     single-flow producer (``routing='single'``), the in-house Tarboton D-inf
     producer (``'dinf'``) or the multiple-flow-direction producer (``'mfd'``) —
-    no fortran. Used as a context manager (the backend protocol; there is no
-    context to set up / tear down here, so ``__enter__`` / ``__exit__`` are
-    no-ops)::
+    no fortran::
 
-        with InhouseRouter(shape, border_status, 'single', dx, dy) as route:
-            for k in range(nt - 1):
-                r = route(elevation)   # RoutingArrays(stack, receivers, ...)
+        route = InhouseRouter(shape, border_status, 'single', dx, dy)
+        for k in range(nt - 1):
+            r = route(elevation)   # RoutingArrays(stack, receivers, ...)
     """
 
     def __init__(self, shape, border_status, routing, dx, dy,
@@ -331,12 +292,6 @@ class InhouseRouter:
         self.mfd_exponent = _resolve_mfd_exponent(mfd_exponent)
         if routing == 'mfd':
             check_mfd_config(routing, dx=self.dx, dy=self.dy)
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
 
     def __call__(self, elevation):
         if self.routing == 'single':

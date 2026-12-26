@@ -44,21 +44,21 @@ def test_compose_vertical_motion_with_flexure():
     uplift = rng.standard_normal((6, 3))       # both tectonic forcings = block uplift
     rebound = rng.standard_normal((6, 3))
     ero = rng.standard_normal((6, 3))
-    surf_up, bed_up = step.compose_vertical_motion(uplift, uplift, rebound, ero)
-    # stock TotalVerticalMotion: surface = sum(up group) - sum(down group);
-    # bedrock = sum(up group). up group = {tect, rebound}; down = {height}.
+    surf_up = step.compose_vertical_motion(uplift, rebound, ero)
+    # stock TotalVerticalMotion: surface = sum(up group) - sum(down group).
+    # up group = {tect, rebound}; down = {height}.
+    # gate: the bedrock sum, which nothing used, is no longer returned
     np.testing.assert_array_equal(surf_up, sum([uplift, rebound]) - sum([ero]))
-    np.testing.assert_array_equal(bed_up, sum([uplift, rebound]))
 
 
 def test_compose_vertical_motion_no_flexure():
     rng = np.random.default_rng(2)
     uplift = rng.standard_normal((4, 4))
     ero = rng.standard_normal((4, 4))
-    surf_up, bed_up = step.compose_vertical_motion(uplift, uplift, None, ero)
+    surf_up = step.compose_vertical_motion(uplift, None, ero)
+    # gate: the bedrock sum, which nothing used, is no longer returned
     # No flexure: up group = {tect} only.
     np.testing.assert_array_equal(surf_up, uplift - ero)
-    np.testing.assert_array_equal(bed_up, uplift)
 
 
 # ---------------------------------------------------------------------------

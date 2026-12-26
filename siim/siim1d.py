@@ -6,8 +6,8 @@ from types import SimpleNamespace
 from .constants import (GRAVITY, KT, RHO_ICE, Co_power, derive_coulomb,
                         derive_power)
 from . import constants as _constants
-from .analytical import analytical_steady_state_solution
-from ._output import output_path
+from .analytical.steady_state import steady_state_reference
+from .forcing import _check_topography, _read_topography, _uniform_step
 from ._core.solvers import (  # shared scalar Newton solvers / H-closures (unified)
     _solve_ice_thickness_power_analytical, _solve_ice_thickness_coulomb,
     _solver_fluvial, _solver_glacial, _solver_glacial_power,
@@ -20,6 +20,7 @@ from ._core.skeleton import (  # 1D joint walk + fill + implicit border step
 from ._core.eroders import _linear_implicit, _modeb_border_erosion  # n = nu = 1 step; border-bed rate
 from ._core.params import GlacialParams
 from ._core.toe import thin_ice_phi, toe_flux_factors as _toe_flux_factor
+from .plotting.profile1d import siim_plotter
 
 
 def _load_initial_topography(src):
@@ -32,51 +33,21 @@ def _load_initial_topography(src):
     Returns
     -------
     arr : (nx,) ndarray
-        Elevation in CSV-natural order (x ascending, 0 → L). siim1d's self.x
-        runs L → 0, so if the loaded profile lands the wrong way, reverse it
-        yourself before passing. With base-level on both sides it usually
-        doesn't matter.
+        Elevation on siim1d's own x, which runs L → 0: a table is placed by
+        its x column whatever the order of its rows, so its highest x lands at
+        x = L. An ndarray is taken as already in that order.
     grid : dict or None
         {'nx', 'L'} when loaded from a file/DataFrame; None when the input was
         already an ndarray (caller keeps user nx/L).
     """
     if isinstance(src, np.ndarray):
-        return np.asarray(src, dtype=float), None
+        return _check_topography(src), None
 
-    import pandas as pd
-    from pathlib import Path
-
-    if isinstance(src, (str, Path)):
-        df = pd.read_csv(src)
-    elif isinstance(src, pd.DataFrame):
-        df = src
-    else:
-        raise TypeError(
-            f"initial_topography must be an ndarray, pandas DataFrame, or "
-            f"CSV filename; got {type(src).__name__}")
-
-    needed = {'x', 'topography__elevation'}
-    missing = needed - set(df.columns)
-    if missing:
-        raise ValueError(
-            f"initial_topography source missing column(s): {sorted(missing)}")
-
-    if 'time' in df.columns:
-        df = df[df['time'] == df['time'].max()]
-
-    df = df.sort_values('x')
-    x_sorted = df['x'].to_numpy()
-    z_sorted = df['topography__elevation'].to_numpy(dtype=float)
-
-    diffs = np.diff(x_sorted)
-    if not np.allclose(diffs, diffs[0]):
-        raise ValueError("initial_topography x coordinates are not uniformly spaced")
-    if not np.all(np.isfinite(z_sorted)):
-        raise ValueError("initial_topography contains NaN")
-
-    nx = len(x_sorted)
-    L = float((nx - 1) * diffs[0])
-    return z_sorted, dict(nx=nx, L=L)
+    df = _read_topography(src, ('x',)).sort_values('x', ascending=False)
+    dx = -_uniform_step(df['x'].to_numpy(), 'x')
+    nx = len(df)
+    return (_check_topography(df['topography__elevation'].to_numpy(dtype=float)),
+            dict(nx=nx, L=(nx - 1) * dx))
 
 
 # SIIM: a 1D model of coupled fluvial and glacial incision, with an analytical solution for the steady state profile.
@@ -109,12 +80,11 @@ class siim:
         # from a deep copy, so a caller mutating an input array later cannot change the run (as siim2d)
         self.set_and_check_parameters(_constants.unwrap_0d(copy.deepcopy(user_params)))
 
-        # composition: analytical solution (standalone class) and plotter.
+        # composition: analytical solution (standalone class; None, with a
+        # warning, where the run has no steady state) and plotter.
         # Pass the analytical-relevant subset of user_params; coerce any
         # array-valued U / zELA to scalars (the analytical only handles scalars).
-        self.analytical = analytical_steady_state_solution(
-            self._analytical_user_params()
-        )
+        self.analytical = steady_state_reference(self._analytical_user_params())
         self.plot = siim_plotter(self)
 
     def _analytical_user_params(self):
@@ -138,7 +108,9 @@ class siim:
                 "Ac", "alpha_g", "lambda_p", "lambda_c", "mu", "nu", "lam",
                 "k", "sliding_law", "ce", "xi", "tau_c", "left_bc", "right_bc",
                 "xo", "L", "nx", "U", "zELA", "hc_over_H")
-        return {**{k: getattr(self, k) for k in keys}, 'sliding_law': self._ss_law}
+        # divide_at_xo: the model's drainage distance is x + xo (_solve_ice_flux)
+        return {**{k: getattr(self, k) for k in keys}, 'sliding_law': self._ss_law,
+                'divide_at_xo': True}
 
     def set_and_check_parameters(self, user_params):
         # default parameters
@@ -307,7 +279,13 @@ class siim:
                       f"nx={params.nx}, L={params.L/1e3:.1f} km, "
                       f"dx={params.L/(params.nx-1):.0f} m")
 
+        _constants.check_parameters(params, _constants.SLIDING_LAWS_1D)
+
         # check for valid boundary conditions
+        for side in ("left_bc", "right_bc"):
+            if getattr(params, side) not in _constants.BOUNDARY_CONDITIONS_1D:
+                raise ValueError(f"{side} must be one of {_constants.BOUNDARY_CONDITIONS_1D}, "
+                                 f"got {getattr(params, side)!r}")
         if (params.left_bc != "base_level") & (params.right_bc != "base_level"):
             raise ValueError("At least one boundary condition must be 'base_level'")
 
@@ -318,6 +296,8 @@ class siim:
         self.t = np.linspace(self.to, self.T, self.nt)  # time (yr)
         self.dt = np.mean(np.diff(self.t))  # time step (yr)
         self.nt_out = params.nt_out  # number of output frames (None = every step)
+        if not (self.nt_out is None or self.nt_out >= 1):
+            raise ValueError(f"nt_out must be None (every step) or >= 1, got {self.nt_out!r}")
 
         self.left_bc = params.left_bc
         self.right_bc = params.right_bc
@@ -329,6 +309,8 @@ class siim:
             self.nx = int(self.L / params.dx) + 1
         else:
             self.nx = params.nx  # number of nodes
+        if not self.nx >= 2:
+            raise ValueError(f"nx must be >= 2 (dx at most L), got nx={self.nx}")
 
         self.x = self.L - np.linspace(0, self.L, self.nx)
         self.dx = np.abs(np.mean(np.diff(self.x)))  # spatial step (m)
@@ -412,11 +394,14 @@ class siim:
                     f"entries; got size {bl_arr.size}.")
             self.bl_run = bl_arr
             self.bl = float(bl_arr.mean())
+        # The last finite bl before each step (-inf where there is none yet).
+        i = np.maximum.accumulate(np.where(np.isfinite(self.bl_run),
+                                           np.arange(self.bl_run.size), -1))[:-1]
+        self._bl_last = np.append(-np.inf, np.where(i >= 0, self.bl_run[i], -np.inf))
         # Global waterline-flotation gate (mode B). Off is for diagnostics only.
         self.flotation_gate = bool(params.flotation_gate)
         # Flotation-ramp width gamma (0 = hard binary gate, bit-for-bit).
         self.flotation_ramp = float(params.flotation_ramp)
-        _constants.check_range('flotation_ramp (gamma)', self.flotation_ramp, 0.0, inclusive=True)
         if self.bl != 0.0:
             warnings.warn(
                 "Nonzero base level bl: the analytical steady-state reference "
@@ -425,7 +410,6 @@ class siim:
                 "profile yourself, or compare shapes.",
                 UserWarning, stacklevel=2)
 
-        _constants.check_range('beta', params.beta, 0.0)   # every zELA/zT conversion divides by it (audit #41)
         # if neither zELA or zT is user defined
         if params.zELA is None and params.zT is None:
             self.zELA = _constants.ZELA
@@ -502,7 +486,6 @@ class siim:
         # Scale exponent of the erosion law (power/coulomb): the efficiency
         # falls with ice flux as (Qg/Q_XI_REF)^(-xi*ell). self.mu/phi/Co stay
         # the sliding law's; the analytical reference applies the shift.
-        # (its range, 0 <= xi < 1, is checked by the analytical reference built in __init__)
         self.xi = float(params.xi)
         if self.xi != 0.0 and self.sliding_law not in ('power', 'coulomb', 'scale-coulomb'):
             raise ValueError("xi applies to the ub-based erosion law of "
@@ -592,31 +575,22 @@ class siim:
         # zs = zb + hc * H (hc = 1 is the historical mean-bed datum).
         self.hc_over_H = (float(_constants.HC_OVER_H) if params.hc_over_H is None
                    else float(params.hc_over_H))
-        _constants.check_range('hc_over_H', self.hc_over_H, 0.0)   # finite, as in 2D
 
         # Ice thickness diffusivity (both modes); None disables.
         self.H_diffusivity = (None if params.H_diffusivity is None
                                           else float(params.H_diffusivity))
-        if self.H_diffusivity is not None:
-            _constants.check_range('H_diffusivity', self.H_diffusivity, 0.0, inclusive=True)
 
         self.toe_slope_correction = bool(params.toe_slope_correction)
         self.phi_toe = self._toe_phi()
-        if self.toe_slope_correction and self.phi_toe >= 1.0:
-            # scale-coulomb's sliding-dominated toe, phi_t = 4/3 - 2 xi: the
-            # correction's c(q) needs phi_t < 1 (xi > 1/6)
-            warnings.warn(f"toe_slope_correction is off: the toe exponent "
-                          f"phi_t = {self.phi_toe:.3g} >= 1 (sliding_law="
-                          f"{self.sliding_law!r}, xi={self.xi:g})", UserWarning, stacklevel=3)
-            self.toe_slope_correction = False
         if not isinstance(params.toe_bed_gate, (bool, np.bool_)):
             raise ValueError(f"toe_bed_gate must be True or False, got {params.toe_bed_gate!r}")
         self.toe_bed_gate = bool(params.toe_bed_gate)
         if self.toe_bed_gate and self._mode_B_active and self.xi > 0.0:
-            # xi > 0 settles its toe on an overdeepening, which the gate leaves
-            # uncorrected: the steady state moves off mode A (73-91 m in z at 5/9)
+            # a steady toe sits on an overdeepening at any xi, which the gate leaves
+            # uncorrected; the offset from mode A is largest here (73-91 m in z at 5/9)
             warnings.warn(f"toe_bed_gate is on with xi={self.xi:g} > 0: the mode-B steady state "
-                          "can sit off mode A; pass toe_bed_gate=False to match it",
+                          "can sit off mode A; pass toe_bed_gate=False (with "
+                          "H_relax_tau='auto', which damps the toe) to match it",
                           UserWarning, stacklevel=3)
         if not isinstance(params.warm_start, (bool, np.bool_)):
             raise ValueError(f"warm_start must be True or False, got {params.warm_start!r}")
@@ -694,8 +668,8 @@ class siim:
                     self.didx_l = didx
                     self.didx_r = didx + 1
 
-            self.xo_l = (self.xo + self.dx) / 2
-            self.xo_r = (self.xo + self.dx) / 2
+            # the divide is midway between the two head nodes, xo upstream of it
+            self.xo_l = self.xo_r = self.xo + self.dx / 2
 
         # divide is at right boundary
         # there is no right side so we set didx_r to nx to index empty array
@@ -746,9 +720,9 @@ class siim:
     def _toe_phi(self):
         """phi_t, the exponent of the singular toe surface S ~ s^-phi_t (s the
         distance from the terminus), for this run's law: power 1/3, Coulomb
-        1/2, effective exponent mu/nu. One source with siim2d, where the
-        derivation lives: siim._core.toe.thin_ice_phi (with the erosion-law
-        scale exponent xi)."""
+        1/2, effective exponent mu/nu, 'scale-coulomb' by xi. The derivation
+        lives in siim._core.toe.thin_ice_phi (with the erosion-law scale
+        exponent xi)."""
         return thin_ice_phi(self.sliding_law, self.phi, xi=self.xi)
 
     def _toe_cells(self):
@@ -902,9 +876,6 @@ class siim:
         # z_s = zb + hc_over_H*H jointly per node (tight closure), dispatched
         # by sliding law.
         if self._mode_B_active:
-            if self.sliding_law not in _constants.SLIDING_LAWS_1D:
-                raise ValueError(
-                    f"Mode B not implemented for sliding_law='{self.sliding_law}'.")
             law_code, p = self._glacial_params_and_code()
             w = self._H_relax_weight()
             _diag_walk(self.zb, self.Qg, self.H, law_code, p,
@@ -1077,6 +1048,18 @@ class siim:
             else:                    # unbounded control (diagnostics only)
                 self.zb[b] = self.zb[b] + (U_b - E) * self.dt
 
+    def _outlets_follow_bl(self):
+        """The 1D twin of ``_core.skeleton._outlets_follow_bl``: an ice-free
+        outlet that stood at or below the last finite base level drops to this
+        step's lower one, and the profile erodes to it as a knickpoint. An
+        outlet above it, or under ice, stays, and all of them at -inf (no water)."""
+        bl, last = self.bl_run[self._forcing_idx], self._bl_last[self._forcing_idx]
+        if -np.inf < bl < last:
+            for b, active in ((0, self.didx_l >= 0), (self.nx - 1, self.didx_r < self.nx)):
+                if (active and self.H[b] <= 0.0
+                        and bl < self.zb[b] <= last):
+                    self.zb[b] = bl
+
     # erosion functions
     def calculate_erosion(self):
         """Erode one step with the law's implicit kernel, with this step's toe
@@ -1177,21 +1160,12 @@ class siim:
         for _ in range(n_sub):
             arr[1:-1] = arr[1:-1] + a_sub * (arr[:-2] - 2.0 * arr[1:-1] + arr[2:])
 
-    def calculate_uplift(self):
-        fj = self._forcing_idx
-        if (self.right_bc == 'reflecting') & (self.left_bc == 'base_level'):
-            self.z[1:] += self.U_matrix[1:, fj] * self.dt
-
-        elif (self.left_bc == 'reflecting') & (self.right_bc == 'base_level'):
-            self.z[:-1] += self.U_matrix[:-1, fj] * self.dt
-
-        elif (self.right_bc == 'base_level') & (self.left_bc == 'base_level'):
-            self.z[1:-1] += self.U_matrix[1:-1, fj] * self.dt
-
-        else:
-            raise ValueError("Boundary conditions not recognized for uplift calculation.")
-
-        # print(max(self.z), self.U_matrix[1:-1, fj] * self.dt)
+    def calculate_uplift(self, z):
+        """Raise ``z`` by this step's uplift, off the base-level nodes."""
+        dz = self.U_matrix[:, self._forcing_idx] * self.dt
+        lo = int(self.left_bc == 'base_level')
+        hi = self.nx - int(self.right_bc == 'base_level')
+        z[lo:hi] += dz[lo:hi]
 
     def calculate_surface_evolution(self):
 
@@ -1215,15 +1189,8 @@ class siim:
         if self._mode_B_active:
             fj = self._forcing_idx
             bl = self.bl_run[fj]  # per-step water-line datum
-            # uplift on z_b (state) using the same BC pattern as calculate_uplift
-            if (self.right_bc == 'reflecting') & (self.left_bc == 'base_level'):
-                self.zb[1:] += self.U_matrix[1:, fj] * self.dt
-            elif (self.left_bc == 'reflecting') & (self.right_bc == 'base_level'):
-                self.zb[:-1] += self.U_matrix[:-1, fj] * self.dt
-            elif (self.right_bc == 'base_level') & (self.left_bc == 'base_level'):
-                self.zb[1:-1] += self.U_matrix[1:-1, fj] * self.dt
-            else:
-                raise ValueError("Boundary conditions not recognized for uplift calculation.")
+            self.calculate_uplift(self.zb)
+            self._outlets_follow_bl()
 
             # build z' = z_b + hc_over_H*H (the real ice surface). This is the ROCK
             # problem's working view: an ICE-FREE base-level outlet presents the
@@ -1307,18 +1274,20 @@ class siim:
             return
 
         # default path: ice-surface tracking (z is state, z_b is bookkep)
-        self.calculate_uplift()
+        self.calculate_uplift(self.z)
 
         # Anchor the base-level outlet(s) at the water-line datum bl (mode A's
         # Dirichlet BC: z[outlet] is otherwise held only by uplift+erosion both
         # skipping it, so it stays at its initial value). Applied before erosion
         # so interior slopes grade to bl; a step in bl(t) enters here as a
         # knickpoint source. bl = 0 default -> the historical z[outlet] = 0.
+        # At -inf (no water) the outlet stays where it is.
         bl = self.bl_run[self._forcing_idx]
-        if self.left_bc == 'base_level':
-            self.z[0] = bl
-        if self.right_bc == 'base_level':
-            self.z[self.nx - 1] = bl
+        if np.isfinite(bl):
+            if self.left_bc == 'base_level':
+                self.z[0] = bl
+            if self.right_bc == 'base_level':
+                self.z[self.nx - 1] = bl
 
         # copy landscape into pre-allocated buffer
         np.copyto(self.z_o, self.z)
@@ -1451,14 +1420,8 @@ class siim:
         self.H[:] = 0.0                     # what the flux solve and the walk give
         self.Qg[:] = 0.0                    # without a positive mass balance
         bl = self.bl_run[fj]
-        if (self.right_bc == 'reflecting') & (self.left_bc == 'base_level'):
-            self.zb[1:] += self.U_matrix[1:, fj] * self.dt
-        elif (self.left_bc == 'reflecting') & (self.right_bc == 'base_level'):
-            self.zb[:-1] += self.U_matrix[:-1, fj] * self.dt
-        elif (self.right_bc == 'base_level') & (self.left_bc == 'base_level'):
-            self.zb[1:-1] += self.U_matrix[1:-1, fj] * self.dt
-        else:
-            raise ValueError("Boundary conditions not recognized for uplift calculation.")
+        self.calculate_uplift(self.zb)
+        self._outlets_follow_bl()
         np.copyto(self.z, self.zb)                      # zb + hc*0
         if self.didx_l >= 0:
             self.z[0] = max(self.z[0], bl)
@@ -1577,19 +1540,23 @@ class siim:
         """Compute RMS difference between the model's profile at output step
         ``i`` (default last) and its analytical SS solution.
 
-        Both sides use the model's channel-floor datum so a perfect model gives
-        ``bed_rms ~ 0``: the model bed is ``z - hc_over_H*H``, and the
-        analytical is built on the same ``hc_over_H`` (forwarded, ED-183).
+        Both sides use the model's drainage distance (``x + xo``) and its
+        channel-floor datum (the model bed is ``z - hc_over_H*H``). An ice-free
+        steady state therefore converges on the reference as ``dx`` shrinks (12
+        m at ``dx`` 100 m, 3 m at 25 m at the defaults). With ice it does not:
+        the reference assumes an accumulation profile and leaves out the
+        precipitation cap (``cap_ice_accumulation``), and the difference, often
+        hundreds of metres, measures those assumptions, not a model error.
         Bedrock can be negative inside thick glaciers and must not be clipped.
 
         Returns
         -------
         (surface_rms, bed_rms) : tuple of float
             RMS values in metres. NaN if the analytical has no SS
-            (``glacier_flag == -1``).
+            (``analytical`` is None or its ``glacier_flag == -1``).
         """
         a = self.analytical
-        if a.surface is None:
+        if a is None or a.surface is None:
             return float('nan'), float('nan')
         z_num = self.z_out[:, i]
         H_num = self.H_out[:, i]
@@ -1606,525 +1573,6 @@ class siim:
         bed_rms     = float(np.sqrt(np.nanmean((zb_num - a_bed ) ** 2)))
         return surface_rms, bed_rms
 
-
-# Plotting class
-from .plotting._profiles import (ProfileMethods, PROFILE_FIELDS, profile_data,
-                                 draw_panel, field_limits)
-from .plotting._style import COLORS, style_axes
-
-
-class siim_plotter(ProfileMethods):
-    """Handles all visualization for the siim model.
-    Accesses model state via self.model reference."""
-
-    def __init__(self, model):
-        self.model = model
-
-    _PROFILE_XLABEL = 'x (km)'      # the 1D grid coordinate, not a channel distance
-
-    def analytical(self, ax=None, bistable=True, basin_rank=0, ref=-1, *legacy,
-                   plot_analytical=None, alpha_ice=None, alpha_zb=None):
-        """Plot the analytical SS profile alone, drawn as ``profile`` draws
-        it (the same renderer, figure, orientation and colours). Handles all
-        flags 1–5; for the bistable flags (4, 5), the fluvial alternative is
-        dotted when ``bistable=True``. ``basin_rank`` and ``ref`` are accepted
-        for call compatibility with the 2D plotter and have no effect.
-        Returns the Axes, or None when there is no steady state to draw.
-
-        ``plot_analytical``, ``alpha_ice`` and ``alpha_zb`` are deprecated and
-        will be removed in 1.0. So is the pre-0.10 positional order
-        ``(ax, alpha_ice, alpha_zb, plot_analytical, bistable)``: a non-bool
-        second argument (or a fifth) is read that way, with a warning.
-        """
-        if legacy or not isinstance(bistable, (bool, np.bool_)):
-            if len(legacy) > 1:
-                raise TypeError('analytical() takes at most 5 positional arguments')
-            warnings.warn('analytical(ax, alpha_ice, alpha_zb, plot_analytical, '
-                          'bistable) positional arguments are deprecated and will be '
-                          'removed in 1.0; pass bistable= by keyword',
-                          DeprecationWarning, stacklevel=2)
-            if isinstance(ref, (bool, np.bool_)) and not ref:
-                return None                           # the old plot_analytical=False
-            bistable = bool(legacy[0]) if legacy else True
-        ignored = 'it is ignored: the fills follow profile()'
-        for name, value, advice in (
-                ('plot_analytical', plot_analytical, 'skip the call instead of passing False'),
-                ('alpha_ice', alpha_ice, ignored), ('alpha_zb', alpha_zb, ignored)):
-            if value is not None:
-                warnings.warn(f'analytical({name}=) is deprecated and will be removed '
-                              f'in 1.0; {advice}', DeprecationWarning, stacklevel=2)
-        if plot_analytical is not None and not plot_analytical:
-            return None
-        m = self.model
-        reference = self._analytical_overlay(bistable)
-        if reference is None:
-            print('No analytical solution available for the current model setup.')
-            return None
-        if m.analytical.glacier_flag == -1:
-            return None
-        return self._draw_analytical(ax, reference)
-
-    def _water_display_1d(self, i):
-        """Reconstruct the water DISPLAY layer for output frame ``i`` (the
-        elevation panel's ponds + sea).
-
-        Water is not stored state — ``z_out`` is the TRUE bed+ice surface
-        (true-state output convention). This mirrors the model's erosion
-        working view: an ICE-FREE base-level outlet presents the WATER LINE
-        ``max(zs, bl)`` (its Dirichlet datum, so the MINIMUM waterline is
-        ``bl`` — 0 by default — NOT the outlet's own bed sill), then
-        :meth:`lake_fill_1d` propagates that level up over any submerged
-        trough. An icy (outflow) outlet keeps its true surface (no floor).
-
-        Returns ``(zs_true, z_fill, wet)``: the true presented surface, the
-        lake-filled water surface, and the boolean wet mask
-        (``z_fill > zs_true``). The caller paints ``zs_true..z_fill`` on the wet
-        segments (skipping ice-dammed ones). ``lake_fill_1d`` walks the run's
-        FINAL divide indices, so snapshots near a divide migration flood
-        approximately."""
-        m = self.model
-        zs_true = m.zb_out[:, i] + m.hc_over_H * m.H_out[:, i]
-        ice = m.H_out[:, i] > 0.0
-        bl_i = m.bl_run[m.output_steps[i]]
-        z_water = m.z_out[:, i].copy()
-        if m.didx_l >= 0 and not ice[0]:
-            z_water[0] = max(z_water[0], bl_i)
-        if m.didx_r < m.nx and not ice[m.nx - 1]:
-            z_water[m.nx - 1] = max(z_water[m.nx - 1], bl_i)
-        z_fill = m.lake_fill_1d(z_water)
-        wet = z_fill > zs_true + 1e-2
-        return zs_true, z_fill, wet
-
-    _PROFILE_FIELDS = tuple(PROFILE_FIELDS)
-    _PROFILE_MOVIE = 'profile_1d'
-
-    def _profile_source(self, ref=-1, basin_rank=0):
-        m = self.model
-        if not hasattr(m, 'z_out') or not m.z_out.size:
-            raise ValueError('No simulation output; run the model first.')
-        values = {spec.attribute: np.asarray(getattr(m, spec.attribute + '_out')).T
-                  for spec in PROFILE_FIELDS.values()}
-        return profile_data(
-            **values, zb=m.zb_out.T, x=m.x / 1e3, times=m.output_times,
-            ela=m.zELA_out, uplift=m.U_matrix[:, m.output_steps].T,
-            water_level=m.bl_run[m.output_steps],
-            tau_c=m.tau_c if m.sliding_law in ('coulomb', 'scale-coulomb') else None, context='',
-        )
-
-    def _analytical_overlay(self, bistable):
-        m = self.model
-        surface, bed = m.analytical._analytical_profiles()
-        if surface is None or bed is None:
-            return None
-        # On the analytical's own grid: the model forwards nx, L and xo, so it
-        # is m.x unless the reference was re-solved on another grid.
-        return profile_data(
-            x=m.analytical.x / 1e3, surface=surface, bed=bed, ela=m.zELA,
-            surface_alt=(m.analytical.surface_alt
-                         if bistable and m.analytical.glacier_flag in (4, 5) else None),
-            H=m.analytical._analytical_ice_thickness(),
-            Qg=m.analytical._analytical_ice_flux(),
-            Qf=m.analytical._analytical_water_flux(),
-        )
-
-    def _draw_profile_extra(self, ax, data, i, field):
-        if field != 'elevation':
-            return
-        m = self.model
-        x_km = data.x
-        ice = data.H[i] > 0
-        zs_true, z_fill, wet = self._water_display_1d(i)
-        if wet.any():
-            hw = 0.5 * abs(x_km[1] - x_km[0])
-            labeled = False
-            w = np.flatnonzero(wet)
-            seg_starts = w[np.r_[True, np.diff(w) > 1]]
-            seg_ends = w[np.r_[np.diff(w) > 1, True]]
-            for a, b in zip(seg_starts, seg_ends):
-                # downstream (toward-outlet) dam cell; skip ice-dammed
-                dam = a - 1 if b <= m.didx_l else (b + 1 if a >= m.didx_r else -1)
-                if 0 <= dam < self.model.nx and ice[dam]:
-                    continue
-                lbl = None if labeled else "Water"
-                if b > a:
-                    ax.fill_between(x_km[a:b+1], zs_true[a:b+1],
-                                    z_fill[a:b+1], color=COLORS["water"],
-                                    alpha=0.5, label=lbl)
-                else:   # single-cell pond: explicit half-cell rectangle
-                    ax.fill_between([x_km[a] - hw, x_km[a] + hw],
-                                    [zs_true[a], zs_true[a]],
-                                    [z_fill[a], z_fill[a]],
-                                    color=COLORS["water"], alpha=0.5, label=lbl)
-                labeled = True
-
-    def _draw_field(self, ax, i, field='elevation', analytical=True,
-                    bistable=True, legend=True):
-        """Single-panel adapter used by the limit-cycle plots."""
-        data = self._profile_source()
-        reference = self._analytical_overlay(bistable) if analytical else None
-        draw_panel(ax, field, data, i, reference)
-        self._draw_profile_extra(ax, data, i, field)
-        ax.set_xlabel(self._PROFILE_XLABEL)
-        style_axes(ax, legend=legend)
-
-    def _pick_side(self, side=None):
-        """Terminus side to analyse: the given index, or (None) the side with
-        the largest terminus excursion. Ignores all-NaN (ice-free) sides."""
-        if side is not None:
-            return int(side)
-        import warnings
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            spreads = (np.nanmax(self.model.Lt_out, axis=1)
-                       - np.nanmin(self.model.Lt_out, axis=1))
-        return int(np.nanargmax(spreads)) if np.isfinite(spreads).any() else 0
-
-    def _detect_limit_cycle(self, side=None, n_settle=None, prominence_frac=0.15):
-        """Locate the settled limit cycle in the terminus-position series Lt(t).
-
-        Returns a dict with the chosen ``side``, the (t, Lt) series, the
-        detected terminus maxima, the last full cycle window ``(i0, i1)``
-        bounded by the two most-settled successive maxima, the ``period``, and
-        the peak-to-peak ``amplitude``. The *last* cycle is used because the
-        MISI oscillation takes a few cycles to settle into a consistent period.
-        """
-        from scipy.signal import find_peaks
-        m = self.model
-        if not hasattr(m, "Lt_out") or m.Lt_out.size == 0:
-            raise ValueError("No simulation output available; run the model first.")
-        t = m.output_times
-        side = self._pick_side(side)
-        Lt = m.Lt_out[side].astype(float)
-        valid = np.isfinite(Lt)
-        if valid.sum() < 3:
-            raise ValueError(f"Side {side} is glaciated for too few frames to find a cycle.")
-        # interpolate over ice-free (NaN) gaps so peak-finding stays continuous.
-        Lt_f = Lt.copy()
-        if not valid.all():
-            Lt_f[~valid] = np.interp(np.flatnonzero(~valid),
-                                     np.flatnonzero(valid), Lt[valid])
-        amp = float(np.nanmax(Lt_f) - np.nanmin(Lt_f))
-        if amp <= 0:
-            raise ValueError("Terminus position is constant — no limit cycle to identify.")
-        # skip the leading transient; default to the second half of the run.
-        if n_settle is None:
-            n_settle = Lt_f.size // 2
-        peaks, _ = find_peaks(Lt_f, prominence=prominence_frac * amp)
-        settled = peaks[peaks >= n_settle]
-        use = settled if settled.size >= 2 else peaks
-        if use.size < 2:
-            raise ValueError(
-                "Could not identify two successive terminus maxima — the run may not "
-                "contain a full settled cycle yet, or try lowering prominence_frac.")
-        i0, i1 = int(use[-2]), int(use[-1])  # last (most settled) full cycle
-        return dict(side=side, t=t, Lt=Lt, Lt_filled=Lt_f, peaks=peaks,
-                    settled_peaks=use, i0=i0, i1=i1,
-                    period=float(t[i1] - t[i0]), amplitude=amp, n_settle=n_settle)
-
-    def _cycle_field_ylim(self, field, sample_idx, z_max=None):
-        """Use the shared unit/limit policy for the selected cycle snapshots."""
-        data = self._profile_source()
-        arrays = [getattr(data, PROFILE_FIELDS[field].attribute)[sample_idx]]
-        if field == 'elevation':
-            arrays.extend([data.zb[sample_idx], data.ela[sample_idx],
-                           data.water_level[sample_idx]])
-        elif field == 'erosion_rate':
-            arrays.append(data.uplift[sample_idx])
-        elif field == 'shear_stress':
-            arrays.append(data.tau_c)
-        lo, hi = field_limits(field, *arrays)
-        return lo, z_max if field == 'elevation' and z_max is not None else hi
-
-    def _limit_cycle(self, side=None, n=10, field="elevation", n_settle=None,
-                    prominence_frac=0.15, figsize=None, ncols=5, z_max=None,
-                    analytical=None, bistable=True, mark_lt=True, legend=False,
-                    save=False, path="limit_cycle", run_id=None):
-        """Private research plot of the terminus-position limit cycle.
-
-        Top panel: terminus position ``Lt`` vs time, with detected maxima
-        marked and the last (most settled) full cycle shaded. Below: a grid of
-        ``n`` snapshots of ``field`` evenly spaced across that one cycle, from
-        its starting maximum (most-advanced terminus) through to the next.
-
-        Parameters
-        ----------
-        side : int or None
-            Terminus side (0/1) to analyse. None auto-selects the side with the
-            largest terminus excursion.
-        n : int
-            Number of snapshot panels spanning one cycle (default 10).
-        field : str
-            One field drawn in every snapshot panel (default 'elevation'). Any
-            field ``plot`` supports: 'elevation', 'ice_thickness', 'ice_flux',
-            'water_flux', 'erosion_rate' (log-scaled, with the uplift rate as a
-            black dashed line), 'shear_stress', 'sliding_velocity'. All panels
-            share a y-limit computed across the cycle so frames are comparable.
-        n_settle : int or None
-            Number of leading output frames to treat as transient and exclude
-            from cycle detection. None uses the second half of the run.
-        prominence_frac : float
-            Maxima-detection prominence as a fraction of the Lt peak-to-peak
-            amplitude (default 0.15).
-        ncols : int
-            Columns in the snapshot grid (default 5).
-        mark_lt : bool
-            Draw the terminus position Lt as a thin dashed vertical line on each
-            snapshot panel (default True; skipped on ice-free frames).
-        analytical : bool or None
-            Overlay the analytical SS solution on each snapshot. None defaults
-            to True for the 'eff-exp' sliding law only; ``bistable``
-            additionally overlays the fluvial alt SS in regimes with flags 4, 5.
-        save : bool
-            If True, save a PNG via output_path ({run_id}_limit_cycle or path).
-
-        Returns
-        -------
-        (fig, info) : the Figure and the detection dict (side, period,
-            amplitude, cycle window, ...) from ``_detect_limit_cycle``.
-        """
-        import matplotlib.gridspec as gridspec
-        import matplotlib.pyplot as plt
-        m = self.model
-        if analytical is None:  # default on for eff-exp only
-            analytical = (m.sliding_law == 'eff-exp')
-        info = self._detect_limit_cycle(side=side, n_settle=n_settle,
-                                        prominence_frac=prominence_frac)
-        i0, i1, t, Lt = info["i0"], info["i1"], info["t"], info["Lt"]
-        # n snapshot indices evenly spaced across the cycle [i0, i1].
-        sample_idx = np.unique(np.round(np.linspace(i0, i1, n)).astype(int))
-        nrows = int(np.ceil(sample_idx.size / ncols))
-        if figsize is None:
-            figsize = (3.2 * ncols, 2.6 * (nrows + 1))
-        fig = plt.figure(figsize=figsize, facecolor="white")
-        gs = gridspec.GridSpec(nrows + 1, ncols, figure=fig)
-
-        # --- top panel: terminus position vs time ---
-        ax_t = fig.add_subplot(gs[0, :])
-        ax_t.plot(t / 1e3, Lt / 1e3, color="navy", lw=1)
-        ax_t.plot(t[info["peaks"]] / 1e3, Lt[info["peaks"]] / 1e3, "v",
-                  color="darkorange", ms=6, label="terminus maxima")
-        ax_t.axvspan(t[i0] / 1e3, t[i1] / 1e3, color="goldenrod", alpha=0.15,
-                     label="cycle shown")
-        ax_t.plot(t[sample_idx] / 1e3, Lt[sample_idx] / 1e3, "o", color="crimson",
-                  ms=4, label="snapshots")
-        ax_t.set_xlabel("Time (kyr)")
-        ax_t.set_ylabel("Terminus $L_t$ (km)")
-        ax_t.set_title(
-            f"Limit cycle: side {info['side']}, period = {info['period'] / 1e3:.2f} kyr, "
-            f"amplitude = {info['amplitude'] / 1e3:.2f} km")
-        ax_t.legend(loc="best")
-        ax_t.grid(True, alpha=0.2)
-
-        # --- snapshot grid spanning one cycle, max Lt -> next max Lt ---
-        x_km = m.x / 1e3
-        ylim = self._cycle_field_ylim(field, sample_idx, z_max)
-        for k, idx in enumerate(sample_idx):
-            r, c = divmod(k, ncols)
-            ax = fig.add_subplot(gs[r + 1, c])
-            self._draw_field(ax, int(idx), field=field, analytical=analytical,
-                             bistable=bistable, legend=(legend and k == 0))
-            ax.set_xlim(x_km[0], x_km[-1])
-            if ylim is not None:
-                ax.set_ylim(*ylim)
-            if mark_lt and np.isfinite(Lt[idx]):  # terminus position reference
-                ax.axvline(Lt[idx] / 1e3, color="dimgray", ls="--", lw=0.8,
-                           zorder=5, label="$L_t$")
-                if legend and k == 0:
-                    ax.legend(loc="upper left")
-            ax.set_title(f"t = {t[idx] / 1e3:.1f} kyr")
-            if c != 0:
-                ax.set_ylabel("")
-            if r + 1 != nrows:
-                ax.set_xlabel("")
-        fig.tight_layout()
-
-        if save:
-            fname = f"{run_id}_limit_cycle" if run_id else path
-            fig.savefig(output_path(fname, "images") + ".png", dpi=150,
-                        bbox_inches="tight")
-        return fig, info
-
-    @staticmethod
-    def _x_ela_crossing(x, z, ela, ice, Lt_ref=np.nan):
-        """Position where surface ``z`` crosses ``ela`` within ice (the
-        snowline), or NaN if there is no crossing. When several exist, the one
-        nearest ``Lt_ref`` is returned, isolating the active flank's snowline."""
-        d = z - ela
-        cross = np.flatnonzero((d[:-1] * d[1:] < 0) & ice[:-1] & ice[1:])
-        if cross.size == 0:
-            return np.nan
-        xc = x[cross] + (x[cross + 1] - x[cross]) * (
-            -d[cross] / (d[cross + 1] - d[cross]))
-        if np.isfinite(Lt_ref):
-            return float(xc[np.argmin(np.abs(xc - Lt_ref))])
-        return float(xc[0])
-
-    def _x_ela_at(self, k, Lt_k):
-        """Snowline position at output frame ``k`` (ice surface ∩ ELA),
-        restricted to glaciated nodes (H > 0), using the per-frame ELA."""
-        m = self.model
-        return self._x_ela_crossing(m.x, m.z_out[:, k], m.zELA_out[k],
-                                    m.H_out[:, k] > 0, Lt_k)
-
-    def _analytical_phase_ss(self):
-        """Steady-state phase coordinates from the analytical solution:
-        dict(lt=L_t, xela=snowline x), or None if there is no glacial SS."""
-        import warnings
-        a = self.model.analytical
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            a_surf, a_bed = a._analytical_profiles()
-        if (a_surf is None or a_bed is None
-                or a.glacier_flag not in (2, 3, 4, 5) or not np.isfinite(a.Lt)):
-            return None
-        xela = self._x_ela_crossing(a.x, a_surf, a.zELA, (a_surf - a_bed) > 0, a.Lt)
-        return dict(lt=a.Lt, xela=xela, bed=float(a_bed.mean()) / a.zELA)
-
-    # phase-portrait axis modes -> (label, can-be-negative)
-    _PHASE_AXES = {
-        "length": (r"Normalized glacier length, $L_t / L$", False),
-        "ela": (r"Normalized ELA position, $x_{\mathrm{ELA}} / L$", False),
-        "imbalance": (r"Domain-mean imbalance, $\langle \dot{E} - U \rangle$ (m/yr)", True),
-        "bed": (r"Normalized mean bed, $\langle z_b \rangle / z_{\mathrm{ELA}}$", True),
-    }
-
-    def _limit_cycle_phase(self, side=None, xaxis="length", yaxis="imbalance",
-                          ax=None, figsize=(7, 6), cmap="viridis", lw=1.5,
-                          alpha=0.8, n_settle=0, logx=False, analytical=True,
-                          colorbar=True, save=False, path="limit_cycle_phase",
-                          run_id=None):
-        """Private research phase portrait of the terminus limit cycle.
-
-        Plots the glacier's trajectory through state space over the whole run,
-        colored by time. The ``xaxis``/``yaxis`` quantities are each one of::
-
-          'length'    : normalized glacier length, L_t / L
-          'ela'       : normalized ELA position x_ELA / L, where x_ELA is the
-                        point at which the ice surface z crosses the ELA
-          'imbalance' : domain-mean erosion–uplift imbalance <E - U> (m/yr),
-                        which is 0 at steady state
-          'bed'       : domain-mean bedrock elevation normalized by the ELA,
-                        <z_b> / z_ELA
-
-        Default axes are x='length', y='imbalance'. The transient spirals in
-        toward the closed limit-cycle loop; frames with no terminus or no
-        surface/ELA crossing break the line.
-
-        Parameters
-        ----------
-        side : int or None
-            Terminus side; None auto-selects the most active side.
-        xaxis, yaxis : {'length', 'ela', 'imbalance', 'bed'}
-            State variables for the two axes (see above).
-        n_settle : int
-            Leading output frames to drop as transient (default 0 = whole run).
-        logx : bool
-            Log-scale the x axis (default False).
-        analytical : bool
-            Overlay the analytical steady state as a point, default True (the
-            'imbalance' coordinate of the SS is 0 by definition). Skipped when
-            the analytical has no glacial SS (glacier_flag not in 2–5).
-        colorbar : bool
-            Draw the time colorbar (default True).
-
-        Returns
-        -------
-        (fig, data) : the Figure and a dict with the side, time ``t``, the phase
-            coordinates ``x``/``y``, the ``xaxis``/``yaxis`` modes, and the
-            analytical ``ss_point`` (x_ss, y_ss).
-        """
-        from matplotlib.collections import LineCollection
-        import matplotlib.pyplot as plt
-        m = self.model
-        if not hasattr(m, "Lt_out") or m.Lt_out.size == 0:
-            raise ValueError("No simulation output available; run the model first.")
-        for axname in (xaxis, yaxis):
-            if axname not in self._PHASE_AXES:
-                raise ValueError(f"axis must be one of {sorted(self._PHASE_AXES)}")
-        side = self._pick_side(side)
-        sl = slice(int(n_settle), None)
-        t = m.output_times[sl]
-        Lt = m.Lt_out[side][sl].astype(float)
-        frames = np.arange(m.output_times.size)[sl]
-
-        # per-frame candidate coordinate series
-        x_ela = np.array([self._x_ela_at(int(frames[j]), Lt[j])
-                          for j in range(t.size)])
-        imbalance = (m.erosion_rate_out[:, frames]
-                     - m.U_matrix[:, m.output_steps[frames]]).mean(axis=0)
-        bed = m.zb_out[:, frames].mean(axis=0) / m.zELA_out[frames]
-        a_ss = (self._analytical_phase_ss()
-                if (analytical and hasattr(m, "analytical")) else None)
-        series = {
-            "length": (Lt / m.L, (a_ss["lt"] / m.L) if a_ss else np.nan),
-            "ela": (x_ela / m.L, (a_ss["xela"] / m.L) if a_ss else np.nan),
-            "imbalance": (imbalance, 0.0 if a_ss else np.nan),
-            "bed": (bed, a_ss["bed"] if a_ss else np.nan),
-        }
-        x, x_ss = series[xaxis]
-        y, y_ss = series[yaxis]
-
-        if ax is None:
-            fig, ax = plt.subplots(figsize=figsize, facecolor="white")
-        else:
-            fig = ax.figure
-
-        # time-colored trajectory (segments with a NaN endpoint don't render).
-        pts = np.column_stack([x, y]).reshape(-1, 1, 2)
-        segs = np.concatenate([pts[:-1], pts[1:]], axis=1)
-        norm = plt.Normalize(t[0] / 1e3, t[-1] / 1e3)
-        lc = LineCollection(segs, cmap=cmap, norm=norm)
-        lc.set_array(t[:-1] / 1e3)
-        lc.set_linewidth(lw)
-        lc.set_alpha(alpha)
-        ax.add_collection(lc)
-
-        # balance reference line on whichever axis is the imbalance.
-        bal = r"$\langle \dot{E} - U \rangle = 0$"
-        if xaxis == "imbalance":
-            ax.axvline(0.0, color="dimgray", ls="--", lw=0.8, label=bal)
-        if yaxis == "imbalance":
-            ax.axhline(0.0, color="dimgray", ls="--", lw=0.8, label=bal)
-
-        if np.isfinite(x_ss) and np.isfinite(y_ss):
-            ax.plot(x_ss, y_ss, "*", color="crimson", ms=15, mec="black",
-                    mew=0.6, zorder=6, label="analytical SS")
-
-        finite = np.isfinite(x) & np.isfinite(y)
-        if finite.any():
-            k0 = int(np.flatnonzero(finite)[0])
-            ax.plot(x[k0], y[k0], "o", color="black", ms=5, label="start")
-            xs = np.append(x[finite], x_ss)  # include SS point in the view
-            ys = np.append(y[finite], y_ss)
-            xmin, xmax = np.nanmin(xs), np.nanmax(xs)
-            ymin, ymax = np.nanmin(ys), np.nanmax(ys)
-            xpad = 0.05 * (xmax - xmin) if xmax > xmin else 0.05
-            ypad = 0.05 * (ymax - ymin) if ymax > ymin else 0.05
-            # clamp at 0 only for non-negative coordinates.
-            xlo = xmin - xpad if self._PHASE_AXES[xaxis][1] else max(0.0, xmin - xpad)
-            ylo = ymin - ypad if self._PHASE_AXES[yaxis][1] else max(0.0, ymin - ypad)
-            ax.set_xlim(xlo, xmax + xpad)
-            ax.set_ylim(ylo, ymax + ypad)
-        if logx:
-            ax.set_xscale("log")
-        ax.set_xlabel(self._PHASE_AXES[xaxis][0])
-        ax.set_ylabel(self._PHASE_AXES[yaxis][0])
-        ax.set_title(f"Limit-cycle phase portrait (side {side})")
-        ax.legend(loc="lower right")
-        ax.grid(True, alpha=0.2)
-        if colorbar:
-            fig.colorbar(lc, ax=ax, label="Time (kyr)")
-        fig.tight_layout()
-
-        if save:
-            fname = f"{run_id}_limit_cycle_phase" if run_id else path
-            fig.savefig(output_path(fname, "images") + ".png", dpi=150,
-                        bbox_inches="tight")
-        return fig, dict(side=side, t=t, x=x, y=y, xaxis=xaxis, yaxis=yaxis,
-                         ss_point=(x_ss, y_ss))
-
-
-# --- Numerical solvers ---
 
 # --- Ice flux solver ---
 
@@ -2299,13 +1747,6 @@ def _solve_ice_thickness_coulomb_vec(D_arr, a_arr, lambda_c, clamp, H0_arr=None)
             H0 = H0_arr[i] if H0_arr is not None else np.nan
             H[i] = _solve_ice_thickness_coulomb(D_arr[i], a_arr[i], lambda_c, clamp, H0=H0)
     return H
-
-# --- Fluvial erosion solver ---
-# E = Kf * Qf^m * S^n  (stream-power law)
-# Fi = (dt / dx^n) * Kf * Qf^m
-
-
-
 
 # --- Glacial effective-exponent sliding law erosion solver ---
 # E = Kg * Qg^mu * S^nu  (eff-exp sliding: a single-power approximation)

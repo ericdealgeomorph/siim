@@ -105,10 +105,11 @@ TOE_SLOPE_CORRECTION = True
 # last icy node takes the toe correction's last-node term only where its bed
 # sits above the extended bare reach below it; on an overdeepened or flat bed
 # it keeps the uncorrected step, which stops the toe amplifying (the fixed-bed
-# eigenvalue fell 1.66 -> 0.25, Coulomb ce=1e-6). Turn it off for scale-coulomb
-# at xi > 0, whose steady toe sits on an overdeepening: there the gate moves the
-# mode-B steady state 73-91 m in z off mode A. False = the ungated step, bit for
-# bit. See siim1d.siim._toe_cells.
+# eigenvalue fell 1.66 -> 0.25, Coulomb ce=1e-6). A steady toe sits on such a bed
+# at every xi, 0 included, so the gate also acts at steady state and moves mode B
+# off mode A (scale-coulomb most: 73-91 m in z at xi = 5/9). To drop it, set it
+# False and damp the toe with H_relax_tau instead. False = the ungated step, bit
+# for bit. See siim1d.siim._toe_cells.
 TOE_BED_GATE = True
 # The least zeta (the terminus's distance beyond the last icy node, in cells)
 # the last-node factor (1 - phi_t)/zeta takes: the terminus is placed no
@@ -130,39 +131,9 @@ TOE_ZETA_MIN = 1e-6
 # linear ramp over 1-5 nodes lowered the trough to 1480 m, and the switch
 # shows no flicker. 2026-11-18.
 TOE_MIN_CELLS = 5
-# EXPERIMENTAL 2D toe slope correction (siim2d, standalone driver, every mode;
-# off by default): siim1d's correction per routing edge. Each edge's glacial
-# slope is multiplied by c(q) = (1 - phi_t)(1 - q)/(1 - q^(1 - phi_t)),
-# q = Q_r/Q*, Q* = min(Q_i, I_r) (I_r the receiver's icy inflow; Q* = Q_i on
-# single-flow routing), where 0 < q < 1; an edge to a bare receiver takes
-# (1 - phi_t)/zeta from the sub-grid terminus (zeta = 1/(1 - Q_r/Q*), floored
-# at TOE_ZETA_MIN) only where at least TOE_MIN_CELLS icy cells route through
-# the node, and the uncorrected step where that slope is no steeper than the
-# bare receiver's (siim._core.step.toe_slope_factor). Off: no 2D run changes.
-# Off by default because the 2D studies of 2026-11-18/19 (before that last
-# rule) found no gain: on the
-# paper suite's D8 strip the uncorrected mode-B cycle trough already sits within
-# 3 m of the 1D limit (1534 m) from 250 to 31 m cells and the correction moves
-# it 0.3-5 m, and on c9's mode-B D8 landscape at 1 km it raises the divide's
-# swing from 89 m to 147 m (a replicate: 91 m) instead of damping it.
-TOE_SLOPE_CORRECTION_2D = False
-# EXPERIMENTAL ablation footprint from the ice (siim2d, standalone driver;
-# off by default): below the ELA the footprint width is alpha_g*H, the
-# valley width on the lagged pass thickness, in place of the Hack width
-# WIDTH_HACK_K*A^WIDTH_HACK_P. It closes the H -> width -> ablation loop the
-# Hack width cuts (model paper sec:ablation: a resonant toe oscillation).
-# Off: no run changes.
-FOOTPRINT_FROM_H = False
-# EXPERIMENTAL footprint width factor f (siim2d, standalone driver): multiplies
-# the below-ELA footprint width, either form (f*WIDTH_HACK_K*A^WIDTH_HACK_P or
-# f*alpha_g*H), and nothing else: alpha_g in the cross-section, the closures
-# and the carve is untouched. 1.0 = the unscaled footprint. Against MinSIA on
-# c6's frozen 1 km beds (2026-11-19) the H form fits best near f = 3.2 in
-# mode C; mode B with D8 does not calibrate on the massif.
-FOOTPRINT_WIDTH_FACTOR = 1.0
 # Parallel mode-B erosion: the eroder dependency is a DAG depth, so
-# topological levels run in order with prange inside each (D-inf and MFD;
-# single flow runs independent subtrees, schedule below) — BIT-FOR-BIT
+# topological levels run in order with prange inside each (D-inf and MFD, under
+# slope_normalise; single flow runs independent subtrees, schedule below) — BIT-FOR-BIT
 # identical to the serial walk at any thread count (pinned by
 # test_parallel_erode). Default ON (Eric, 2026-07-07; it is
 # purely a scheduling change — SFR coulomb steps measured -43%). False = the
@@ -221,14 +192,6 @@ DEFAULT_SLIDING_LAW = 'power'  # 'eff-exp', 'power', or 'coulomb' (every front-e
 SLIDING_LAWS = ('eff-exp', 'power', 'coulomb')   # the accepted sliding_law values
 SLIDING_LAWS_1D = SLIDING_LAWS + ('scale-coulomb',)  # siim1d also takes the scale-dependent Coulomb law
 BOUNDARY_CONDITIONS_1D = ('base_level', 'reflecting')   # 1D left_bc / right_bc
-# Numerics backend for the flexure + hillslope-diffusion operators (2D):
-# 'inhouse' = siim's scipy.fft plate solve (_core.flexure) + numba ADI diffuser
-# (_core.hillslope) — the ONLY accepted value since the S5 standalone flip
-# (the fortran arms are deleted; the param survives as the numerics plug
-# point). The ADI is bit-for-bit with the retired fs.diffusion for uniform kd;
-# the FFT flexure is native-grid (fixes the fortran pihy anisotropy bug) and
-# validated against the closed-form Kelvin point-load solution.
-NUMERICS_BACKEND = 'inhouse'
 # 2D time-loop driver. 'inhouse' (default since the S5 standalone flip) =
 # siim's own framework-free time loop (_core.driver); 'xsimlab' = the OPTIONAL
 # fastscape/xsimlab adapter orchestration (conda env only — the guarded
@@ -236,16 +199,6 @@ NUMERICS_BACKEND = 'inhouse'
 # ds_out). The two are bit-for-bit on the same backend, gated by
 # test_driver_vs_xsimlab (adapter CI job).
 DRIVER_DEFAULT = 'inhouse'
-# 2D flow-routing backend: 'inhouse_d8' = siim's numba D8 fill-then-route
-# producer (_core.step.route_d8 / _core.routing._d8_*) — the ONLY accepted
-# value since the standalone-driver transition (the fortran SFR arm is deleted).
-# The param survives as the ROUTER-CONTRACT plug point: a future backend
-# (e.g. fastscapelib) re-widens the
-# accepted set. The S4 router swap was the one NON-bit-for-bit numeric change
-# of the standalone migration (tie-break/basin-carve paths differ from the
-# retired fortran SFR; gated behaviorally by test_d8_receiver_parity vs the
-# frozen raw fortran refs + the router contract battery).
-ROUTER_DEFAULT = 'inhouse_d8'
 
 # 2D initial surface (siim2d). With no initial_topography, a tent from 0 at the
 # fixed_value edges up to INITIAL_MAX_ELEVATION; uniform tie-breaking noise of
@@ -319,6 +272,54 @@ def check_range(name, value, lo, *, inclusive=False, hi=None, hi_inclusive=False
         raise ValueError(f"{name} must be {rule}; {got}")
 
 
+# check_range bounds of the inputs siim1d and siim2d share or keep to themselves:
+# the one table both constructors check against (check_parameters). ce, Ko and P
+# may be 0 (nothing erodes, no precipitation).
+_POSITIVE, _NON_NEGATIVE, _FINITE = dict(lo=0.0), dict(lo=0.0, inclusive=True), dict(lo=None)
+PARAMETER_RANGES = {
+    **dict.fromkeys(('L', 'Lx', 'Ly', 'xo', 'dx', 'k_h', 'd', 'sigma', 'k', 'beta', 'beta_abl',
+                     'n', 'Ac', 'alpha_g', 'lambda_p', 'lambda_c', 'tau_c',
+                     'hc_over_H'), _POSITIVE),
+    **dict.fromkeys(('P', 'Ko', 'ce', 'm', 'D', 'flotation_ramp', 'H_diffusivity',
+                     'width_hack_k'), _NON_NEGATIVE),
+    **dict.fromkeys(('to', 'T', 'U', 'border_bed_uplift', 'mu', 'width_hack_p',
+                     'initial_max_elevation', 'noise_amplitude'), _FINITE),
+    'coulomb_clamp': dict(lo=0.0, hi=1.0),
+    'xi': dict(lo=0.0, inclusive=True, hi=1.0),
+    'lam': dict(lo=0.0, inclusive=True, hi=1.0),
+}
+# None is a default of these, not a missing value
+_NONE_IS_DEFAULT = frozenset({'P', 'm', 'mu', 'dx', 'lam', 'lambda_c', 'beta_abl',
+                              'border_bed_uplift', 'H_diffusivity', 'hc_over_H'})
+
+
+def check_parameters(params, sliding_laws):
+    """Refuse an input outside PARAMETER_RANGES, NaN climate or base level, a
+    clock that does not run forward and an unknown sliding law: the checks
+    siim1d and siim2d share. ``params`` holds the merged parameters (a
+    namespace; scalars, series and fields alike)."""
+    import numpy as np                      # constants itself stays numpy-free at import
+    given = vars(params)
+    for name, bounds in PARAMETER_RANGES.items():
+        if name in given and not (given[name] is None and name in _NONE_IS_DEFAULT):
+            check_range(name, given[name], **bounds)
+    # nu and ell share a sign; ell, when given, is the one the law derives from
+    exponent = 'nu' if params.ell is None else 'ell'
+    check_range(exponent, given[exponent], 0.0)
+    # an infinite ELA or base level is a limit (no ice, no water), NaN is an error
+    for name in ('zELA', 'zT', 'bl'):
+        sides = given[name] if isinstance(given[name], dict) else {None: given[name]}
+        for side, value in sides.items():
+            if value is not None and np.isnan(np.asarray(value, dtype=float)).any():
+                raise ValueError(f"{name if side is None else f'{name}[{side!r}]'} contains NaN")
+    if not params.nt >= 2:
+        raise ValueError(f"nt must be >= 2 (one step at least), got nt={params.nt}")
+    if not params.T > params.to:
+        raise ValueError(f"T must be finite and later than to, got to={params.to}, T={params.T}")
+    if params.sliding_law not in sliding_laws:
+        raise ValueError(f"sliding_law must be one of {sliding_laws}, got {params.sliding_law!r}")
+
+
 # --- Per-sliding-law parameter dispatch -------------------------------------
 LawConstants = namedtuple('LawConstants', 'ell nu mu phi Co')
 
@@ -378,36 +379,12 @@ DEFAULT_MODE = MODE_BEDROCK_ICE
 # mode='C' or an explicit carve_width=True (Eric, 2026-07-07).
 DEFAULT_MODE_2D = 'C'
 
-# --- Mode-C standard defaults -----------------------------------------------
-# Mode C (mode B + sub-grid width carving — siim's flagship carved mode)
-# defaults trunk-surface routing OFF since 0.11.0 (decisions/2026-11-20-trunk-
-# surface-off.md): against MinSIA, the 1D runs and iSOSIA's V valley it did
-# nothing, hurt, or was matched by recalibrating ce; it is deprecated and will
-# be removed. Every mode now resolves it OFF; the sentinel and this constant
-# stay until the removal. siim2d and the fastscape facade (glacial_processes)
-# both resolve the sentinel with mode_c_standard() after mode normalization; an
-# explicit user value always wins. siim2d damps mode D alone, with
-# MODE_D_INNER_DAMPING (below); modes B and C run undamped by default.
-MODE_C_TRUNK_SURFACE = False
-
-
-def mode_c_standard(is_mode_c):
-    """The mode-C standard ``trunk_surface`` default.
-
-    ``MODE_C_TRUNK_SURFACE`` for mode C (mode B with sub-grid carving),
-    ``False`` otherwise. Callers apply it only to a sentinel left at ``None``;
-    an explicit user value wins.
-    """
-    return MODE_C_TRUNK_SURFACE if is_mode_c else False
-
-
 # --- Mode-D standard defaults -----------------------------------------------
 # Mode D = mode C + the valley <-> sheet reading (REGIME_* below) choosing valley
 # or sheet rules per cell; decisions/2026-11-02-mode-d.md, 2026-11-03-mode-d-defaults.md
 # and 2026-11-13-channel-sheet-discharge-reading.md (private). siim2d writes these into every mode-D parameter the user did not
 # set; an explicit value wins. The damping is MODE_D_INNER_DAMPING (below),
-# with MODE_D_INNER_RELAX the 'omega' preset's dial (whole-domain omega 1/3); the Hack footprint coefficient is WIDTH_HACK_K, as in every mode; the fabricated trunk V is off
-# (on, it roughly triples the planview flicker on sheet-dominated beds); the
+# with MODE_D_INNER_RELAX the 'omega' preset's dial (whole-domain omega 1/3); the Hack footprint coefficient is WIDTH_HACK_K, as in every mode; the
 # routing filter acts on sheet cells only (its thickness fades with s); MFD
 # routing, the only routing mode D accepts. Everything else resolves as in mode C. Measured against the shallow-
 # ice reference (MinSIA) at 1 km with the volumes counted over the sub-grid width
@@ -418,7 +395,6 @@ def mode_c_standard(is_mode_c):
 # -3.9 %), +7.0 / -10.5 / +2.6 % at 2. (Under the retired rim-and-flank reading,
 # 2026-11-05: +16.9 / -6.6 / -0.8 %.)
 MODE_D_INNER_RELAX = 1.0 / 3.0
-MODE_D_TRUNK_SURFACE = False
 MODE_D_ROUTING_FILTER_FACTOR = 2.0
 MODE_D_FLOW_ROUTING = 'mfd'
 _MODE_TO_CODE = {       # keyed in lower case: normalize_mode ignores case
@@ -578,9 +554,7 @@ MODE_D_INNER_DAMPING = 'adaptive'
 # smoother, not a display filter: filtering redistributes Q and hence the
 # diagnosed H, and the graph can send flux along an edge that is uphill on the
 # unfiltered surface. 0 = off (bit-for-bit). Mode B/C, the standalone driver
-# and square cells only, and not with trunk_surface (the opposite-regime
-# routing device) outside mode D, whose valley <-> sheet map fades each where
-# the other applies. Windows wrap on looped axes and truncate at non-looped edges.
+# and square cells only. Windows wrap on looped axes and truncate at non-looped edges.
 ROUTING_FILTER_FACTOR = 0.0
 
 # Overtopping-gated router surface, opt-in; the ruled mode-C setting of 2026-11-27 (siim._core.overtopping; guide: advanced).
@@ -592,10 +566,9 @@ OVERTOPPING_BAND = (1.5, 3.0)
 OVERTOPPING_TRUNCATE = 4.0
 
 # --- Valley <-> sheet devices (mode D) ---------------------------------------
-# Five valley devices assume the routing string carries the WHOLE glacier with
+# Four valley devices assume the routing string carries the WHOLE glacier with
 # EMPTY flanks within alpha_g*H: the hc = HC_OVER_H channel datum, the Hack
-# ablation footprint, the sub-grid carve, the fabricated trunk V and (by
-# exclusion) the routing filter. A sheet has FULL flanks and breaks them. In
+# ablation footprint, the sub-grid carve and (by exclusion) the routing filter. A sheet has FULL flanks and breaks them. In
 # mode D every cell carries a confinedness s (1 = valley, mode C's code
 # exactly; 0 = sheet; any s in [0, 1]) from the reading below: the binary class
 # read once per step after the passes from the committed H and the eroded bed,
@@ -614,9 +587,7 @@ OVERTOPPING_TRUNCATE = 4.0
 #   footprint      wide*s + cell*(1 - s) below the ELA (the sheet recipe's
 #                  width_hack_k = 0 special case retires);
 #   carve          widening factor * s(source): a sheet source carves nothing;
-#   trunk V        router surface V*s + dynamic*(1 - s), then
-#   filter         thickness H*(1 - s) for window and weights — the two router
-#                  devices coexist only in mode D.
+#   filter         thickness H*(1 - s) for window and weights.
 # Standalone driver only (the adapter refuses mode D).
 HC_SHEET = 1.0
 
@@ -775,29 +746,3 @@ def resolve_mfd_exponent(value, finite=False):
             "steepest link alone).", stacklevel=3)
         return math.inf
     return p
-
-# --- Fabricated trunk-surface routing (mode B/C, opt-in `trunk_surface`; deprecated, off by default) ---
-# The trunk-surface provider routes (the router graph ONLY; FIREWALL: see
-# siim._core.driver) on a fabricated ice surface
-# with a LINEAR cross-valley dip toward the centerline, so flow converges onto
-# the trunk chain and the centerline's raw flux is the full cross-section
-# discharge. The dip is a
-# routing NUMERICS device, not physics (real trunk surfaces are ~convex-up);
-# nothing physical is computed from it. Cross-slope S_c = TRUNK_DIP_K * S_v(s),
-# S_v the local down-valley surface slope at the source. D8 convergence needs
-# S_c > (sqrt(2)-1)*S_v ~= 0.414*S_v; 0.6 sits safely above with margin.
-# The `trunk_dip_k=None` default is ROUTER-DERIVED
-# (_core.router.resolve_trunk_dip_k): TRUNK_DIP_K under D8 and D-inf,
-# TRUNK_DIP_K_MFD under MFD.
-TRUNK_DIP_K = 0.6
-# MFD (p = 1) leaks off the trunk axis through the two down-valley diagonals:
-# axis leak = 2s/(1+2s), s = max(1-k, 0)/sqrt(2), ZERO exactly at k >= 1 (the
-# first-flank leak is 1/(2+sqrt2) ~= 0.293 AT k = 1 and decays slowly above it
-# as 1/(1 + k + sqrt2*k), the inward-upstream diagonal turning downhill past
-# k = 1: 0.242 at k = 1.3, 0.172 at k = 2). D8 and D-inf keep 0.6: D-inf's
-# leak clamps to zero at k = 1 and collapses its cycle there.
-# Closed form + measurement: docs/dev/mfd_valleys_e1e2.md section 9.1.
-TRUNK_DIP_K_MFD = 1.0
-# Slope floor for flat reaches (m/m): where the down-valley surface slope falls
-# below this, S_v is floored here so the dip still beats routing ties/noise.
-TRUNK_DIP_FLOOR = 1e-3

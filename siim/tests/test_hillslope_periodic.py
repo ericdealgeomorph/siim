@@ -1,6 +1,9 @@
-"""The hillslope ADI on looped axes (audit #2, #26; ED-174): a looped axis has
-no edge, so its first and last rows (columns) are neighbours across the seam
-and the implicit systems are cyclic. Before, a looped edge was a no-flux wall."""
+"""The hillslope ADI on looped axes (audit #2, #26; ED-174) and closed edges. A
+looped axis has no edge: its first and last rows (columns) are neighbours across
+the seam and the implicit systems are cyclic (before, a looped edge was a no-flux
+wall). A closed row or column takes both half-steps, with no exchange across it."""
+import itertools
+
 import numpy as np
 import pytest
 
@@ -60,7 +63,75 @@ def test_periodic_axis_matches_the_dense_adi_and_conserves():
     a = D * 0.5 * dt / dy ** 2
     L = -2 * np.eye(ny) + np.roll(np.eye(ny), 1, 1) + np.roll(np.eye(ny), -1, 1)
     want = np.linalg.solve(np.eye(ny) - a * L, (np.eye(ny) + a * L) @ zy)
-    np.testing.assert_array_equal(got[:, [0, -1]], z[:, [0, -1]])   # frozen x edges (fortran quirk)
-    for c in range(1, nx - 1):
+    # gate: the free x edges were frozen, as in the fortran; they diffuse now
+    for c in range(nx):
         np.testing.assert_allclose(got[:, c], want, rtol=0, atol=1e-9)
         assert abs(got[:, c].sum() - zy.sum()) < 1e-8
+
+
+@pytest.mark.pin
+def test_closed_side_edges_diffuse_like_the_interior():
+    """Free left and right columns were frozen at their starting relief, a
+    fortran quirk: with x closed and y looped the step is the exact ADI pair of
+    the no-flux operator, and conserves the summed elevation."""
+    rng = np.random.default_rng(2)
+    ny, nx, D, dt = 9, 11, 0.8, 5e3
+    z = rng.uniform(0., 100., (ny, nx))
+    a = D * 0.5 * dt / 1e3 ** 2
+    Lx = -2 * np.eye(nx) + np.eye(nx, k=1) + np.eye(nx, k=-1)
+    Lx[0, 0] = Lx[-1, -1] = -1.0
+    Ly = -2 * np.eye(ny) + np.roll(np.eye(ny), 1, 1) + np.roll(np.eye(ny), -1, 1)
+    half = np.linalg.solve(np.eye(nx) - a * Lx, ((np.eye(ny) + a * Ly) @ z).T).T
+    want = np.linalg.solve(np.eye(ny) - a * Ly, half @ (np.eye(nx) + a * Lx).T)
+    got = diffuse(z, D, dt, nx, ny, (nx - 1) * 1e3, (ny - 1) * 1e3, _ALL_FREE, True, False)
+    np.testing.assert_allclose(got, want, rtol=0, atol=1e-10)
+    assert abs(got.sum() - z.sum()) < 1e-9
+
+
+_AXES = {'fixed': ['fixed_value'] * 2, 'fixed_closed': ['fixed_value', 'core'],
+         'closed_fixed': ['core', 'fixed_value'], 'closed': ['core'] * 2, 'looped': ['looped'] * 2}
+
+
+@pytest.mark.pin
+@pytest.mark.parametrize('x, y', itertools.product(_AXES, _AXES))
+def test_the_transposed_grid_gives_the_transposed_answer(x, y):
+    """Rows and columns are treated alike, corners included. Closed top and
+    bottom rows used to miss the first half-step, so they diffused along
+    themselves at half strength. (D uniform: the two half-steps then commute.)"""
+    ny, nx = 9, 13
+    z = np.random.default_rng(1).uniform(0., 1000., (ny, nx))
+
+    def run(z_, x_, y_):
+        n_y, n_x = z_.shape
+        return diffuse(z_, 1.3, 3e5, n_x, n_y, (n_x - 1) * 1e3, (n_y - 1) * 1e3,
+                       _ibc_from_border_status(_AXES[x_] + _AXES[y_]), y_ == 'looped', x_ == 'looped')
+    np.testing.assert_allclose(run(z, x, y), run(z.T, y, x).T, rtol=0, atol=1e-11)
+
+
+@pytest.mark.pin
+def test_a_closed_grid_conserves_its_mass():
+    ny, nx = 9, 13
+    start = z = np.random.default_rng(1).uniform(0., 1000., (ny, nx))
+    for _ in range(500):
+        z = diffuse(z, 1.3, 3e4, nx, ny, 12e3, 8e3, _ALL_FREE)
+    assert abs(z.sum() - start.sum()) < 1e-11 * start.sum()
+    assert np.ptp(z) < 0.1 * np.ptp(start)
+
+
+@pytest.mark.parametrize('kx, ky', [(1, 0), (0, 1), (2, 1)], ids=['x', 'y', 'xy'])
+def test_a_cosine_mode_on_a_closed_grid_decays_at_the_analytical_rate(kx, ky):
+    """cos(kx pi x/L) cos(ky pi y/L) decays as exp(-D (kx^2 + ky^2) pi^2 t/L^2):
+    by one factor on every cell, edges and corners too, and to second order in
+    the cell and the step. At half strength the edge along the mode lags."""
+    L, D, T = 16e3, 1.0, 1e7
+    exact = np.exp(-D * (kx ** 2 + ky ** 2) * (np.pi / L) ** 2 * T)
+    errors = []
+    for n in (16, 32):
+        c = (np.arange(n) + 0.5) / n                       # cell centres; the walls are half a cell out
+        start = z = np.cos(ky * np.pi * c)[:, None] * np.cos(kx * np.pi * c)[None]
+        for _ in range(n):
+            z = diffuse(z, D, T / n, n, n, L - L / n, L - L / n, _ALL_FREE)
+        ratio = z / start
+        np.testing.assert_allclose(ratio, ratio[n // 2, n // 2], rtol=1e-10)
+        errors.append(abs(ratio[0, 0] - exact))
+    assert errors[0] < 0.02 * exact and 3.5 < errors[0] / errors[1] < 4.5

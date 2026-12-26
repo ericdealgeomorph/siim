@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "siim-lem"
-version = "0.12.0"
+version = "0.13.0"
 description = "Sliding Ice Incision Model (siim): coupled glacial-fluvial landscape evolution."
 readme = "README.md"
 authors = [
@@ -108,6 +108,9 @@ markers = [
     # An invariant that must not regress; the matching one-liner (with its why)
     # lives in _memory/design/conventions.md.
     "pin: invariant that must not regress",
+    # Runs by default, in CI too; `-m 'not slow'` leaves it out of a quick
+    # local pass.
+    "slow: takes more than about ten seconds",
 ]
 filterwarnings = [
     # Third-party (xsimlab) deprecation noise — not siim's to fix. No category

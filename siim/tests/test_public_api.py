@@ -20,7 +20,7 @@ import siim.fastscape as F
 # adding names is fine, dropping one breaks.
 ADVERTISED = {
     "GlacialLaw", "GlacialFlowAccumulator", "GlacialSPLModeA", "GlacialSPLModeB",
-    "GlacialSPLModeC", "GlacialSurfaceToErode", "TrunkSurfaceToErode",
+    "GlacialSPLModeC", "GlacialSurfaceToErode",
     "SedimentTracker", "GlacialFlexure", "DinfFlowRouter",
     "D8FlowRouter", "GlacialBlockUplift", "HillslopeDiffusion", "InitialTopography",
     "MfdFlowRouter",
@@ -98,21 +98,10 @@ def test_siim2d_uses_the_helper():
 
 
 
-@pytest.mark.parametrize("kw,surf2erode", [
-    # gate: the mode-C standard's trunk surface is off since 2026-11-20 (Eric)
-    (dict(mode='C'), 'GlacialSurfaceToErode'),                   # the mode-C standard (off)
-    (dict(mode='C', trunk_surface=True), 'TrunkSurfaceToErode'),  # explicit opt-in
-    (dict(mode='B'), 'GlacialSurfaceToErode'),                   # plain B: standard off
-    (dict(mode='B', carve=True), 'GlacialSurfaceToErode'),       # B + carve IS mode C
-    (dict(mode='B', trunk_surface=True), 'TrunkSurfaceToErode'),  # explicit opt-in
-])
-def test_glacial_processes_resolves_mode_C_standard(kw, surf2erode):
-    """The facade resolves trunk_surface=None by siim2d's rule (off in every
-    mode since 2026-11-20); an explicit value wins."""
-    assert F.glacial_processes(**kw)['surf2erode'] is getattr(F, surf2erode)
+@pytest.mark.parametrize("kw", [dict(mode='C'), dict(mode='B'), dict(mode='B', carve=True)])
+def test_modes_B_and_C_route_on_the_ice_surface(kw):
+    assert F.glacial_processes(**kw)['surf2erode'] is F.GlacialSurfaceToErode
 
 
-def test_glacial_processes_mode_A_ignores_trunk_surface():
-    """Mode A keeps fastscape's stock surf2erode whatever trunk_surface says."""
+def test_mode_A_keeps_the_stock_surf2erode():
     assert 'surf2erode' not in F.glacial_processes(mode='A')
-    assert F.glacial_processes(mode='A', trunk_surface=True) == F.glacial_processes(mode='A')

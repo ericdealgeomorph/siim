@@ -984,7 +984,7 @@ def d8_interior_mask(border_status, ny, nx):
 
 # =============================================================================
 # Topological level index for the level-scheduled parallel eroders
-# (eroders._erode_modeb_*_levels, the ``parallel_erode`` toggle). A node's
+# (eroders._erode_modeb_eff_levels, the ``parallel_erode`` toggle). A node's
 # level is 1 + the max level over its (real) receivers, so every node in a
 # level depends only on strictly lower levels — levels run in order, nodes
 # within a level in parallel. Nodes are bucketed in stack order (stable), so

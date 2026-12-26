@@ -127,9 +127,7 @@ def test_sediment_carve_adds_to_yield():
     multistability) — measured under inhouse_d8: source ratio 1.0306 ==
     border-flux ratio 1.0306 (conservation exact) while the domain-summed
     proxy read 0.99."""
-    # Isolate the carve: pin the mode-C standard flags off so the carve-on /
-    # carve-off twins differ ONLY in carve_width.
-    base = _glac(mode='B', track_sediment=True, trunk_surface=False)
+    base = _glac(mode='B', track_sediment=True)
     on = siim2d({**base, 'carve_width': True, 'widening_rate': 0.0})
     on.run()
     off = siim2d({**base, 'carve_width': False})
@@ -272,70 +270,18 @@ def test_flexure_slot_is_glacial_flexure():
     assert on._process_overrides()['flexure'] is GlacialFlexure
 
 
-@pytest.mark.adapter
-def test_facade_flexure_backend_chain_inhouse():
-    """The facade's flexure chain resolves in-house end to end: the installed
-    class, the variable DEFAULT an un-set input var resolves to, and the
-    plate-solve callable that default resolves to. (The fortran arm of this
-    chain died at the 0.9.1 standalone flip.)"""
-    import attr
-    from types import SimpleNamespace
-    from siim import constants as _constants
-    from siim._core.flexure import flexure as inhouse_flexure
-    from siim.fastscape import GlacialFlexure, glacial_processes
-
-    assert glacial_processes(
-        flexure=True, numerics_backend='inhouse')['flexure'] is GlacialFlexure
-    assert attr.fields_dict(
-        GlacialFlexure)['numerics_backend'].default == _constants.NUMERICS_BACKEND
-    assert GlacialFlexure._flexure_solve(
-        SimpleNamespace(numerics_backend='inhouse')) is inhouse_flexure
-
-
 @pytest.mark.parametrize('bad', ['fortan', 'fortran'])
 def test_flexure_backend_invalid_raises(bad):
-    """An invalid numerics_backend raises the clear ValueError at the siim2d
-    entry point — both the typo ('fortan', the historical regression) and the
-    RETIRED 'fortran' option (deleted at the 0.9.1 standalone flip; its
-    rejection is the deletion's regression pin)."""
+    """numerics_backend is removed: passing it raises an error naming it."""
     with pytest.raises(ValueError, match="numerics_backend"):
         siim2d(_glac(numerics_backend=bad))
 
 
-@pytest.mark.adapter
-@pytest.mark.parametrize('bad', ['fortan', 'fortran'])
-def test_flexure_backend_invalid_raises_facade(bad):
-    """The same rejection at the adapter facade and the GlacialFlexure solve
-    resolution (a typo must not silently run in-house)."""
-    from types import SimpleNamespace
-    from siim.fastscape import GlacialFlexure, glacial_processes
-
-    with pytest.raises(ValueError, match="numerics_backend"):
-        GlacialFlexure._flexure_solve(SimpleNamespace(numerics_backend=bad))
-    with pytest.raises(ValueError, match="numerics_backend"):
-        glacial_processes(numerics_backend=bad)
-
-
 @pytest.mark.parametrize('bad', ['fortan', 'fortran'])
 def test_router_backend_invalid_raises(bad):
-    """An invalid router_backend raises the clear ValueError at the siim2d entry
-    point — both a typo and the RETIRED 'fortran' option (deleted at the 0.9.1
-    standalone flip). The twin of ``test_flexure_backend_invalid_raises``; the
-    deletion's regression pin for the router arm (S5 review, note 21)."""
+    """router_backend is removed: passing it raises an error naming it."""
     with pytest.raises(ValueError, match="router_backend"):
         siim2d(_glac(router_backend=bad))
-
-
-@pytest.mark.adapter
-@pytest.mark.parametrize('bad', ['fortan', 'fortran'])
-def test_router_backend_invalid_raises_facade(bad):
-    """The same router_backend rejection at the adapter facade
-    (``glacial_processes``) — a retired/typo backend must not silently wire the
-    fortran slot that no longer exists."""
-    from siim.fastscape import glacial_processes
-
-    with pytest.raises(ValueError, match="router_backend"):
-        glacial_processes(router_backend=bad)
 
 
 # ---------------------------------------------------------------------------

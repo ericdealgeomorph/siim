@@ -16,8 +16,7 @@ from .solvers import (
 )
 
 # =============================================================================
-# 2D erosion loops — walk directed graph instead of 1D array indices.
-# Kf and Kg are per-node arrays because dx = lengths[i] varies per edge.
+# The n = nu = 1 closed forms, single- and multi-receiver.
 # =============================================================================
 
 @numba.njit(cache=True)
@@ -59,54 +58,6 @@ def _linear_dinf_below(zo_i, z_cut, n_rec, receivers_i, weights_i, lengths_i,
             return zi
         z_cut = zi
     return zi
-
-
-@numba.njit(cache=True)
-def _linear_erode_2d(z, zo, Qf, Qg, Kf, Kg, m, mu, stack, rec):
-    """Linear (n=nu=1) implicit erosion on a directed graph."""
-    for i in stack:
-        r = rec[i]
-        if r != i:
-            if Qg[i] > 0.0:   # under ice (align w/ the other 6 eroders; m13)
-                Gi = Kg[i] * Qg[i] ** mu
-                z[i] = _linear_implicit(zo[i], z[r], Gi)
-            else:
-                Fi = Kf[i] * Qf[i] ** m
-                z[i] = _linear_implicit(zo[i], z[r], Fi)
-
-
-@numba.njit(cache=True)
-def _nonlinear_erode_2d(z, zo, Qf, Qg, Kf, Kg, m, mu, n, nu, stack, rec):
-    """Nonlinear implicit erosion on a directed graph."""
-    for i in stack:
-        r = rec[i]
-        if r != i:
-            if Qg[i] > 0.0:   # under ice (align w/ the other 6 eroders; m13)
-                Gi = Kg[i] * Qg[i] ** mu
-                z[i] = _solver_glacial(zo[i], z[r], Gi, nu)
-            else:
-                Fi = Kf[i] * Qf[i] ** m
-                z[i] = _solver_fluvial(zo[i], z[r], Fi, n)
-
-
-@numba.njit(cache=True)
-def _power_erode_2d(z, zo, Qf, Qg, H, Kf, Kg_prefactor, m, n, t, lambda_p, stack, rec):
-    """Power sliding law erosion on a directed graph."""
-    ell_half = t / 3.0  # ell/2 = t/3  (since t = 3*ell/2)
-    for i in stack:
-        r = rec[i]
-        if r != i:
-            if Qg[i] > 0.0:
-                # rheology_factor = 1 when H=0 (well-defined, finite glacial
-                # erosion); falling back to fluvial here gave 'long shallow glaciers'
-                # because H-solver returns 0 at S=0 nodes, and Qf << Qg there.
-                # Matches siim1d's _power_erode.
-                rheology_factor = 1.0 + (H[i] / lambda_p) ** 2
-                Gi = Kg_prefactor[i] * (Qg[i] / rheology_factor) ** ell_half
-                z[i] = _solver_glacial_power(zo[i], z[r], Gi, t)
-            else:
-                Fi = Kf[i] * Qf[i] ** m
-                z[i] = _solver_fluvial(zo[i], z[r], Fi, n)
 
 
 # =============================================================================
@@ -233,32 +184,6 @@ def _power_erode_2d_dinf(z, zo, Qf, Qg, H, dt, Ko, ce, m, n, t, lambda_p,
 # differs (walks fastscape's directed graph via stack/receivers instead of 1D
 # indices). See ``docs/guides/concepts.md`` for the governing-model overview.
 # =============================================================================
-
-@numba.njit(cache=True)
-def _coulomb_erode_2d(z, zo, Qf, Qg, H, Kf, A_const_nodal, m, n, ell, t,
-                      cg, rho_g_g, tau_c, lambda_c, clamp,
-                      lengths, stack, rec, warm_H=False):
-    """Regularized Coulomb sliding law erosion on a directed graph (with kt
-    absorbed in cg).
-    A_const_nodal[i] = (dt / lengths[i]^t) * ce * (cg^(2/5)/alpha_g)^ell;
-    the per-node Qg^(3*ell/5) and (H, R)-dependent mass factor are applied inside.
-    ``warm_H``: warm-start the Newton's inner H solves (see
-    :func:`_solver_glacial_coulomb`), the first from the walk's ``H[i]``.
-    """
-    exp_Q = 3.0 * ell / 5.0
-    for i in stack:
-        r = rec[i]
-        if r != i and lengths[i] > 0.0:
-            if Qg[i] > 0.0:
-                A_pre = A_const_nodal[i] * Qg[i] ** exp_Q
-                z[i] = _solver_glacial_coulomb(
-                    zo[i], z[r], Qg[i], A_pre, ell, t,
-                    cg, rho_g_g, tau_c, lambda_c, lengths[i], clamp,
-                    warm_H=warm_H, H_init=H[i])
-            else:
-                Fi = Kf[i] * Qf[i] ** m
-                z[i] = _solver_fluvial(zo[i], z[r], Fi, n)
-
 
 @numba.njit(cache=True)
 def _F_coulomb_dinf_residual(zik, zo_i, n_rec, receivers_i, weights_i, lengths_i,
@@ -449,94 +374,30 @@ def _modeb_border_erosion(law_code, qi, slope, Hi,
 
 
 # =============================================================================
-# Mode-B SFR erosion step (step 4 of the joint walk): build the per-node Kf/Kg
-# rate arrays and erode the lake-filled view in place. Lifted verbatim from the
-# three SFR mode-B kernels; the law-agnostic skeleton calls the dispatch and
-# the inactive-law constants reach only the unused branch.
+# SFR erosion step (step 4 of the mode-B joint walk, and mode A's erosion of the
+# surface): the serial walk over _erode_node_sfr, which the subtree-parallel
+# twin (_erode_modeb_sfr_subtrees) shares. Law dispatch is per node; the
+# inactive-law constants reach only the unused branch.
 # =============================================================================
 
 @numba.njit(cache=True)
-def _erode_modeb_sfr_effexp(z_filled, z_pre, water_flux, ice_flux,
-                            Ko, Co, n, nu, m, mu, dt, lengths, stack, rec):
-    nn = z_filled.shape[0]
-    Kf = np.zeros(nn)
-    Kg = np.zeros(nn)
-    for i in range(nn):
-        if lengths[i] > 0.0:
-            Kf[i] = dt / lengths[i] ** n * Ko
-            Kg[i] = dt / lengths[i] ** nu * Co
-    if n == 1.0 and nu == 1.0:
-        _linear_erode_2d(z_filled, z_pre, water_flux, ice_flux, Kf, Kg, m, mu, stack, rec)
-    else:
-        _nonlinear_erode_2d(z_filled, z_pre, water_flux, ice_flux, Kf, Kg, m, mu, n, nu, stack, rec)
-
-
-@numba.njit(cache=True)
-def _erode_modeb_sfr_power(z_filled, z_pre, water_flux, ice_flux, H_flat,
-                           Ko, ce, n, nu, m, cg, alpha_g, lambda_p,
-                           dt, lengths, stack, rec):
-    nn = z_filled.shape[0]
-    ell = 3.0 * nu / 5.0
-    t = 3.0 * ell / 2.0
-    ell_half = ell / 2.0
-    Kf = np.zeros(nn)
-    Kg_prefactor = np.zeros(nn)
-    base = ce * (cg * lambda_p ** 2 / alpha_g ** 2) ** ell_half
-    for i in range(nn):
-        if lengths[i] > 0.0:
-            Kf[i] = dt / lengths[i] ** n * Ko
-            Kg_prefactor[i] = dt / lengths[i] ** t * base
-    _power_erode_2d(z_filled, z_pre, water_flux, ice_flux, H_flat,
-                    Kf, Kg_prefactor, m, n, t, lambda_p, stack, rec)
-
-
-@numba.njit(cache=True)
-def _erode_modeb_sfr_coulomb(z_filled, z_pre, water_flux, ice_flux, H_flat,
-                             Ko, ce, n, nu, m, cg, alpha_g,
-                             lambda_c, tau_c, coulomb_clamp, rho_g_g,
-                             dt, lengths, stack, rec, warm_H=False):
-    nn = z_filled.shape[0]
-    ell = nu / 2.0
-    t = 6.0 * ell / 5.0
-    Kf = np.zeros(nn)
-    A_const_nodal = np.zeros(nn)
-    base_A = ce * (cg ** 0.4 / alpha_g) ** ell
-    for i in range(nn):
-        if lengths[i] > 0.0:
-            Kf[i] = dt / lengths[i] ** n * Ko
-            A_const_nodal[i] = dt / lengths[i] ** t * base_A
-    _coulomb_erode_2d(z_filled, z_pre, water_flux, ice_flux, H_flat,
-                      Kf, A_const_nodal, m, n, ell, t,
-                      cg, rho_g_g, tau_c, lambda_c, coulomb_clamp,
-                      lengths, stack, rec, warm_H=warm_H)
-
-
-@numba.njit(cache=True)
-def _erode_modeb_sfr(law_code, z_filled, z_pre, water_flux, ice_flux, H_flat,
+def _erode_modeb_sfr(law_code, z, zo, water_flux, ice_flux, H_flat,
                      Ko, Co, ce, n, nu, m, mu, cg, alpha_g, lambda_p,
                      lambda_c, tau_c, coulomb_clamp, rho_g_g,
                      dt, lengths, stack, rec, warm_H=False):
-    """Dispatch the mode-B SFR erosion step on ``law_code`` (``warm_H``: the
-    Coulomb Newton's warm-started inner H solves)."""
-    if law_code == LAW_EFFEXP:
-        _erode_modeb_sfr_effexp(z_filled, z_pre, water_flux, ice_flux,
-                                Ko, Co, n, nu, m, mu, dt, lengths, stack, rec)
-    elif law_code == LAW_POWER:
-        _erode_modeb_sfr_power(z_filled, z_pre, water_flux, ice_flux, H_flat,
-                               Ko, ce, n, nu, m, cg, alpha_g, lambda_p,
-                               dt, lengths, stack, rec)
-    else:
-        _erode_modeb_sfr_coulomb(z_filled, z_pre, water_flux, ice_flux, H_flat,
-                                 Ko, ce, n, nu, m, cg, alpha_g,
-                                 lambda_c, tau_c, coulomb_clamp, rho_g_g,
-                                 dt, lengths, stack, rec, warm_H=warm_H)
+    """The serial SFR erosion step, ``z`` in place, receivers first (``warm_H``:
+    the Coulomb Newton's warm-started inner H solves)."""
+    pre = _node_prefactors(law_code, n, nu, ce, cg, alpha_g, lambda_p)
+    for i in stack:
+        _erode_node_sfr(law_code, i, z, zo, water_flux, ice_flux, H_flat,
+                        Ko, Co, n, nu, m, mu, cg, lambda_p, lambda_c, tau_c,
+                        coulomb_clamp, rho_g_g, dt, lengths, rec, pre, warm_H)
 
 
 # =============================================================================
 # Mode-B D-inf erosion step (step 4): erode the working view in place via the
-# multi-receiver D-inf eroders. Sibling of _erode_modeb_sfr — the D-inf eroders
-# take dt + the rate constants directly (no precomputed Kf/Kg) plus the
-# (nb_receivers, receivers, weights, lengths) graph, so the signatures differ.
+# multi-receiver D-inf eroders. Sibling of _erode_modeb_sfr, over the
+# (nb_receivers, receivers, weights, lengths) graph.
 # Lifted verbatim from the six D-inf kernels; shared by the mode-A (on z_flat,
 # zo) and mode-B (on the filled view) D-inf skeletons.
 # =============================================================================
@@ -682,8 +543,7 @@ def _erode_node_eff(law_code, i, z, zo, water_flux, ice_flux, H,
                     lambda_c, tau_c, coulomb_clamp, rho_g_g, dt, pre, warm_H):
     """One node's implicit erosion against its SINGLE effective receiver
     (:func:`_eff_recv_erode`), written to ``z[i]``: the per-node arithmetic of
-    the SFR eroders (:func:`_erode_modeb_sfr` and the loops it calls)
-    expression for expression, with ``pre`` from :func:`_node_prefactors`. A
+    the SFR eroder (:func:`_erode_node_sfr`) expression for expression, with ``pre`` from :func:`_node_prefactors`. A
     border, a cell with no effective receiver and one at ``L <= 0`` keep
     their ``z[i]``."""
     n_rec = nb_receivers[i]
@@ -784,12 +644,10 @@ def _erode_modeb_eff_levels(law_code, z, zo, water_flux, ice_flux, H,
 # only the fluvial-only twin in _core.fluvial still uses) and every
 # node within a level is independent — its receivers all live in strictly
 # lower, already-finalized levels. Levels run in order; nodes within a level
-# run under ``prange``. Writes are disjoint (z[i] only) and the per-node
-# arithmetic replicates the serial eroders expression-for-expression (the
-# prefactors are computed from the same formulas — including the two
-# distinct ell_half rounding paths the serial SFR/D-inf power eroders use),
-# so the result is BIT-FOR-BIT identical to the serial walk at any thread
-# count — pinned by test_parallel_erode.
+# run under ``prange``. Writes are disjoint (z[i] only) and the serial walk
+# calls the same per-node function, so the result is BIT-FOR-BIT identical to
+# it at any thread count — pinned by test_parallel_erode. The per-receiver
+# D-inf eroders (``slope_normalise=False``) have no parallel twin.
 #
 # The SFR graph is a forest, so its parallel eroder runs on independent
 # subtrees instead of levels (_core.routing._subtrees_sfr): the few nodes that
@@ -803,7 +661,7 @@ def _erode_node_sfr(law_code, i, z, zo, water_flux, ice_flux, H_flat,
                     Ko, Co, n, nu, m, mu, cg, lambda_p, lambda_c, tau_c,
                     coulomb_clamp, rho_g_g, dt, lengths, rec, pre, warm_H):
     """One node of the mode-B SFR erosion step, written to ``z[i]``: the
-    per-node arithmetic of :func:`_erode_modeb_sfr` and the loops it calls,
+    arithmetic of the serial and the subtree-parallel walk both,
     with ``pre`` from :func:`_node_prefactors`. A self-receiver keeps its
     ``z[i]``, and so does a Coulomb node at ``lengths[i] <= 0``."""
     r = rec[i]
@@ -811,15 +669,15 @@ def _erode_node_sfr(law_code, i, z, zo, water_flux, ice_flux, H_flat,
         return
     linear, t_p, base_p, ell_half_p, ell_c, t_c, base_c, exp_Q = pre
     if law_code == LAW_EFFEXP:
-        Kf_i = dt / lengths[i] ** n * Ko if lengths[i] > 0.0 else 0.0
-        Kg_i = dt / lengths[i] ** nu * Co if lengths[i] > 0.0 else 0.0
         if ice_flux[i] > 0.0:
+            Kg_i = dt / lengths[i] ** nu * Co if lengths[i] > 0.0 else 0.0
             Gi = Kg_i * ice_flux[i] ** mu
             if linear:
                 z[i] = _linear_implicit(zo[i], z[r], Gi)
             else:
                 z[i] = _solver_glacial(zo[i], z[r], Gi, nu)
         else:
+            Kf_i = dt / lengths[i] ** n * Ko if lengths[i] > 0.0 else 0.0
             Fi = Kf_i * water_flux[i] ** m
             if linear:
                 z[i] = _linear_implicit(zo[i], z[r], Fi)
@@ -827,6 +685,9 @@ def _erode_node_sfr(law_code, i, z, zo, water_flux, ice_flux, H_flat,
                 z[i] = _solver_fluvial(zo[i], z[r], Fi, n)
     elif law_code == LAW_POWER:
         if ice_flux[i] > 0.0:
+            # rheology_factor = 1 where H = 0 (finite glacial erosion): falling
+            # back to fluvial there gave 'long shallow glaciers', as the H
+            # solve returns 0 at S = 0 nodes and Qf << Qg. As siim1d's.
             Kg_pref = (dt / lengths[i] ** t_p * base_p
                        if lengths[i] > 0.0 else 0.0)
             rheology_factor = 1.0 + (H_flat[i] / lambda_p) ** 2
@@ -872,98 +733,3 @@ def _erode_modeb_sfr_subtrees(law_code, z, zo, water_flux, ice_flux, H_flat,
                             H_flat, Ko, Co, n, nu, m, mu, cg, lambda_p,
                             lambda_c, tau_c, coulomb_clamp, rho_g_g, dt,
                             lengths, rec, pre, warm_H)
-
-
-@numba.njit(cache=True, parallel=True)
-def _erode_modeb_dinf_levels(law_code, z, zo, water_flux, ice_flux, H,
-                             Ko, Co, ce, n, nu, m, mu, cg, alpha_g, lambda_p,
-                             lambda_c, tau_c, coulomb_clamp, rho_g_g, dt,
-                             nb_receivers, receivers, weights, lengths,
-                             order, offsets, nlev):
-    """Level-parallel twin of :func:`_erode_modeb_dinf` (same dispatch, same
-    per-node arithmetic; ``order``/``offsets``/``nlev`` from
-    :func:`siim._core.routing._levels_dinf`)."""
-    linear = n == 1.0 and nu == 1.0
-    # power constants (exactly _erode_modeb_dinf_power + _power_erode_2d_dinf:
-    # base uses ell_half = t/3.0 — the D-inf rounding path, not SFR's ell/2)
-    ell_pw = 3.0 * nu / 5.0
-    t_pw = 3.0 * ell_pw / 2.0
-    ell_half_pw = t_pw / 3.0
-    base_pw = ce * (cg * lambda_p ** 2 / alpha_g ** 2) ** ell_half_pw
-    # coulomb constants (exactly _erode_modeb_dinf_coulomb + _coulomb_erode_2d_dinf)
-    ell_c = nu / 2.0
-    t_c = 6.0 * ell_c / 5.0
-    exp_Q = 3.0 * ell_c / 5.0
-    base_A_with_dt = dt * (ce * (cg ** 0.4 / alpha_g) ** ell_c)
-    for lev in range(nlev):
-        for k in numba.prange(offsets[lev], offsets[lev + 1]):
-            i = order[k]
-            n_rec = nb_receivers[i]
-            if n_rec == 0:
-                continue
-            if n_rec == 1 and receivers[i, 0] == i:
-                continue
-            if law_code == LAW_EFFEXP:
-                if linear:
-                    # closed form (matches _linear_erode_2d_dinf)
-                    is_glacial = ice_flux[i] > 0.0
-                    K_sum = 0.0
-                    Kz_sum = 0.0
-                    zr_max = -np.inf
-                    for kk in range(n_rec):
-                        r = receivers[i, kk]
-                        L = lengths[i, kk]
-                        if L <= 0.0:
-                            continue
-                        if is_glacial:
-                            Gi = (dt / L) * Co * ice_flux[i] ** mu
-                        else:
-                            Gi = (dt / L) * Ko * water_flux[i] ** m
-                        wG = weights[i, kk] * Gi
-                        K_sum += wG
-                        Kz_sum += wG * z[r]
-                        if wG > 0.0 and z[r] > zr_max:
-                            zr_max = z[r]
-                    if K_sum > 0.0:
-                        zi = (zo[i] + Kz_sum) / (1.0 + K_sum)
-                        if zr_max > zi:   # a receiver above the root (audit #7)
-                            if is_glacial:
-                                zi = _linear_dinf_below(
-                                    zo[i], zi, n_rec, receivers[i], weights[i],
-                                    lengths[i], z, Co, ice_flux[i], mu, dt)
-                            else:
-                                zi = _linear_dinf_below(
-                                    zo[i], zi, n_rec, receivers[i], weights[i],
-                                    lengths[i], z, Ko, water_flux[i], m, dt)
-                        z[i] = zi
-                else:
-                    if ice_flux[i] > 0.0:
-                        p = nu
-                        A = Co * ice_flux[i] ** mu
-                    else:
-                        p = n
-                        A = Ko * water_flux[i] ** m
-                    z[i] = _solver_nonlinear_dinf(zo[i], n_rec, receivers[i],
-                                                  weights[i], lengths[i], z,
-                                                  A, p, dt)
-            elif law_code == LAW_POWER:
-                if ice_flux[i] > 0.0:
-                    rheology_factor = 1.0 + (H[i] / lambda_p) ** 2
-                    G_o = base_pw * (ice_flux[i] / rheology_factor) ** ell_half_pw
-                    p = t_pw
-                else:
-                    G_o = Ko * water_flux[i] ** m
-                    p = n
-                z[i] = _solver_nonlinear_dinf(zo[i], n_rec, receivers[i],
-                                              weights[i], lengths[i], z,
-                                              G_o, p, dt)
-            else:
-                if ice_flux[i] > 0.0:
-                    z[i] = _solver_glacial_coulomb_dinf(
-                        zo[i], n_rec, receivers[i], weights[i], lengths[i],
-                        z, ice_flux[i], base_A_with_dt, ell_c, t_c, exp_Q,
-                        cg, rho_g_g, tau_c, lambda_c, coulomb_clamp)
-                elif water_flux[i] > 0.0:
-                    z[i] = _solver_nonlinear_dinf(zo[i], n_rec, receivers[i],
-                                                  weights[i], lengths[i], z,
-                                                  Ko * water_flux[i] ** m, n, dt)

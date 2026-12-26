@@ -109,3 +109,25 @@ and the profile plots draw it as dashed lines. It assumes an uncapped mass
 balance, so treat it as a guide to the steady state's scale and shape, not the
 state a run must reach. Under time-varying forcing it uses the lowest ELA and
 the mean uplift rate and precipitation.
+
+## Limits
+
+- **Nothing is deposited.** Rivers, ice and hillslopes remove rock; the model has
+  no alluvium, till, moraine, delta or basin fill, and rivers carry their load
+  off the grid whatever its size (only hillslope diffusion moves rock from one
+  cell to the next). `track_sediment` adds up the eroded volume passing each
+  cell; it does not lay any of it down.
+- **The analytical reference can be far off.** At the 1D defaults in mode A its
+  divide stands at 1947 m against the run's 2565 m, mostly because it leaves out
+  the cap on accumulation: with `cap_ice_accumulation=False` the run gives 2132
+  m. The gap is smaller in {doc}`../getting_started/first_1d_run`.
+- **Ice sheets are checked for one case only**, against the exact profile of a
+  sheet that deforms without sliding. Sheets under the Coulomb and
+  effective-exponent laws have no such check.
+- **Sheet margins are rough.** The margin of a free-standing sheet can move back
+  and forth by about 95 m under constant forcing. A margin that runs obliquely to the
+  grid over a rough bed is 25 to 50 % off.
+- **Mode D's cap flickers.** Where cells change class between channel and sheet,
+  an ice cap's surface can move by a metre or more from one step to the next.
+- **There is no calving**, and in 2D mode A ignores `bl`
+  ({doc}`configuring_a_run`).

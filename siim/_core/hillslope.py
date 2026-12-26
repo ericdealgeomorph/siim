@@ -9,8 +9,8 @@ Thomas tridiagonal solve per row/column, and the exact Dirichlet (fixed) /
 one-sided no-flux (free) edge branches keyed to the same ``ibc`` digit map. The
 Thomas solver is independently expressed from the standard row recurrence. The
 scheme is unconditionally stable and, for spatially-uniform ``k_d`` (siim's
-scalar ``D``), reproduces ``fs.diffusion`` bit-for-bit (twin-gated,
-``rtol`` ~1e-12).
+scalar ``D``) and four fixed edges, reproduces ``fs.diffusion`` bit-for-bit
+(twin-gated, ``rtol`` ~1e-12).
 
 numpy/numba only -- no fastscape/xsimlab imports (framework-free core). This is
 the HILLSLOPE diffuser (topography); distinct from :mod:`siim._core.diffusion`,
@@ -25,14 +25,17 @@ Edge/``ibc`` map (single source: ``fs.processes.boundary`` +
     col i=0      -> cbc[3]      (left)
     col i=nx-1   -> cbc[1]      (right)
 
-On a non-looped x axis the outer boundary COLUMNS (i=0, i=nx-1) are left
-unchanged by the scheme (the y-pass writes only interior columns) -- a structural quirk of the fortran ADI
-that is reproduced exactly for the bit-for-bit gate.
+Both half-steps act on a FREE row or column as on the interior, with no
+exchange across the edge, so the four sides are alike and the sum over a closed
+grid is conserved. Here the fortran is not followed: its x-pass writes interior
+rows only and its y-pass interior columns only, which diffused a closed top or
+bottom edge along itself at half strength and froze a closed side edge. A fixed
+row or column stays as it was.
 
 A LOOPED axis (``wrap_y`` / ``wrap_x``) has no edge: its first and last rows
 (columns) are neighbours across the seam, so they join the implicit solve as
 interior cells and that axis's tridiagonal systems become cyclic
-(:func:`_solve_cyclic_tridiagonal`). The fortran-twin claims above hold for
+(:func:`_solve_cyclic_tridiagonal`). The fortran-twin claim above holds for
 grids with no looped axis.
 """
 import numpy as np
@@ -88,128 +91,61 @@ def _solve_cyclic_tridiagonal(lower, diagonal, upper, rhs, solution, size):
 
 
 @numba.njit(cache=True)
-def _adi_step(z, kd, dt, dx, dy, fix_r0, fix_rN, fix_c0, fix_cN, wrap_y, wrap_x):
-    """One ADI diffusion step (two ``dt/2`` half-steps) on ``z`` (ny, nx), face
-    diffusivities from the arithmetic mean of ``kd`` (ny, nx). ``fix_*`` are the
-    fixed-value (Dirichlet) flags for the four edges (row 0 / row ny-1 / col 0 /
-    col nx-1); a False flag is the one-sided no-flux branch. On a looped axis
-    (``wrap_y`` / ``wrap_x``) there is no edge: every row (column) is interior,
-    its neighbours taken across the seam, and that axis's systems are cyclic.
-    A non-looped x axis keeps the fortran quirk that the boundary columns are
-    frozen (never written by the y-pass). With neither axis looped the float
-    operations are the fortran twin's, bit-for-bit. Serial (no prange)."""
+def _half_step(z, kd, h2dt, dx, dy, fix_r0, fix_rN, fix_c0, fix_cN, wrap_y, wrap_x):
+    """One ``dt/2`` half-step on ``z`` (ny, nx): implicit along the rows (x),
+    explicit across them (y). ``fix_*`` flag the fixed-value edges (row 0 / row
+    ny-1 / col 0 / col nx-1): a fixed row is left as it is, a fixed column keeps
+    its value in the solve. Nothing crosses a free edge. On a looped axis
+    (``wrap_y`` / ``wrap_x``) there is no edge, and the systems along x are cyclic."""
     ny, nx = z.shape
-    h2dt = 0.5 * dt
-    zint = z.copy()
-    zintp = z.copy()
-    r_lo, r_hi = (0, ny) if wrap_y else (1, ny - 1)
-    c_lo, c_hi = (0, nx) if wrap_x else (1, nx - 1)
-
-    # --- first pass: implicit in x, explicit in y ------------------------------
+    out = z.copy()
     diag = np.empty(nx)
-    sup = np.zeros(nx)
-    inf = np.zeros(nx)
+    sup = np.empty(nx)
+    inf = np.empty(nx)
     f = np.empty(nx)
     res = np.empty(nx)
-    for r in range(r_lo, r_hi):
-        rp = r + 1 if r < ny - 1 else 0
-        rm = r - 1 if r > 0 else ny - 1
-        for c in range(c_lo, c_hi):
-            cp = c + 1 if c < nx - 1 else 0
-            cm = c - 1 if c > 0 else nx - 1
-            axp = 0.5 * (kd[r, cp] + kd[r, c]) * h2dt / (dx * dx)
-            axm = 0.5 * (kd[r, cm] + kd[r, c]) * h2dt / (dx * dx)
+    for r in range(ny):
+        if not wrap_y and ((r == 0 and fix_r0) or (r == ny - 1 and fix_rN)):
+            continue
+        # a free row is its own neighbour beyond the edge: no exchange there
+        rp = r + 1 if r < ny - 1 else (0 if wrap_y else r)
+        rm = r - 1 if r > 0 else (ny - 1 if wrap_y else r)
+        for c in range(nx):
+            cp = c + 1 if c < nx - 1 else (0 if wrap_x else c)
+            cm = c - 1 if c > 0 else (nx - 1 if wrap_x else c)
+            axp = 0.5 * (kd[r, cp] + kd[r, c]) * h2dt / (dx * dx) if cp != c else 0.0
+            axm = 0.5 * (kd[r, cm] + kd[r, c]) * h2dt / (dx * dx) if cm != c else 0.0
             ayp = 0.5 * (kd[rp, c] + kd[r, c]) * h2dt / (dy * dy)
             aym = 0.5 * (kd[rm, c] + kd[r, c]) * h2dt / (dy * dy)
             diag[c] = 1.0 + axp + axm
             sup[c] = -axp
             inf[c] = -axm
-            f[c] = (zintp[r, c] + ayp * zintp[rp, c]
-                    - (ayp + aym) * zintp[r, c] + aym * zintp[rm, c])
+            f[c] = (z[r, c] + ayp * z[rp, c]
+                    - (ayp + aym) * z[r, c] + aym * z[rm, c])
         if wrap_x:
             _solve_cyclic_tridiagonal(inf, diag, sup, f, res, nx)
         else:
             if fix_c0:
-                diag[0] = 1.0
-                sup[0] = 0.0
-                f[0] = zintp[r, 0]
-            else:
-                axp = 0.5 * (kd[r, 1] + kd[r, 0]) * h2dt / (dx * dx)
-                ayp = 0.5 * (kd[rp, 0] + kd[r, 0]) * h2dt / (dy * dy)
-                aym = 0.5 * (kd[rm, 0] + kd[r, 0]) * h2dt / (dy * dy)
-                diag[0] = 1.0 + axp
-                sup[0] = -axp
-                f[0] = (zintp[r, 0] + ayp * zintp[rp, 0]
-                        - (ayp + aym) * zintp[r, 0] + aym * zintp[rm, 0])
+                diag[0], sup[0], f[0] = 1.0, 0.0, z[r, 0]
             if fix_cN:
-                diag[nx - 1] = 1.0
-                inf[nx - 1] = 0.0
-                f[nx - 1] = zintp[r, nx - 1]
-            else:
-                axm = 0.5 * (kd[r, nx - 2] + kd[r, nx - 1]) * h2dt / (dx * dx)
-                ayp = 0.5 * (kd[rp, nx - 1] + kd[r, nx - 1]) * h2dt / (dy * dy)
-                aym = 0.5 * (kd[rm, nx - 1] + kd[r, nx - 1]) * h2dt / (dy * dy)
-                diag[nx - 1] = 1.0 + axm
-                inf[nx - 1] = -axm
-                f[nx - 1] = (zintp[r, nx - 1] + ayp * zintp[rp, nx - 1]
-                             - (ayp + aym) * zintp[r, nx - 1] + aym * zintp[rm, nx - 1])
+                diag[nx - 1], inf[nx - 1], f[nx - 1] = 1.0, 0.0, z[r, nx - 1]
             _solve_tridiagonal(inf, diag, sup, f, res, nx)
-        for c in range(nx):
-            zint[r, c] = res[c]
+        out[r] = res
+    return out
 
-    # --- second pass: implicit in y, explicit in x ------------------------------
-    diag = np.empty(ny)
-    sup = np.zeros(ny)
-    inf = np.zeros(ny)
-    f = np.empty(ny)
-    res = np.empty(ny)
-    for c in range(c_lo, c_hi):
-        cp = c + 1 if c < nx - 1 else 0
-        cm = c - 1 if c > 0 else nx - 1
-        for r in range(r_lo, r_hi):
-            rp = r + 1 if r < ny - 1 else 0
-            rm = r - 1 if r > 0 else ny - 1
-            axp = 0.5 * (kd[r, cp] + kd[r, c]) * h2dt / (dx * dx)
-            axm = 0.5 * (kd[r, cm] + kd[r, c]) * h2dt / (dx * dx)
-            ayp = 0.5 * (kd[rp, c] + kd[r, c]) * h2dt / (dy * dy)
-            aym = 0.5 * (kd[rm, c] + kd[r, c]) * h2dt / (dy * dy)
-            diag[r] = 1.0 + ayp + aym
-            sup[r] = -ayp
-            inf[r] = -aym
-            f[r] = (zint[r, c] + axp * zint[r, cp]
-                    - (axp + axm) * zint[r, c] + axm * zint[r, cm])
-        if wrap_y:
-            _solve_cyclic_tridiagonal(inf, diag, sup, f, res, ny)
-        else:
-            if fix_r0:
-                diag[0] = 1.0
-                sup[0] = 0.0
-                f[0] = zint[0, c]
-            else:
-                axp = 0.5 * (kd[0, cp] + kd[0, c]) * h2dt / (dx * dx)
-                axm = 0.5 * (kd[0, cm] + kd[0, c]) * h2dt / (dx * dx)
-                ayp = 0.5 * (kd[1, c] + kd[0, c]) * h2dt / (dy * dy)
-                diag[0] = 1.0 + ayp
-                sup[0] = -ayp
-                f[0] = (zint[0, c] + axp * zint[0, cp]
-                        - (axp + axm) * zint[0, c] + axm * zint[0, cm])
-            if fix_rN:
-                diag[ny - 1] = 1.0
-                inf[ny - 1] = 0.0
-                f[ny - 1] = zint[ny - 1, c]
-            else:
-                axp = 0.5 * (kd[ny - 1, cp] + kd[ny - 1, c]) * h2dt / (dx * dx)
-                axm = 0.5 * (kd[ny - 1, cm] + kd[ny - 1, c]) * h2dt / (dx * dx)
-                aym = 0.5 * (kd[ny - 2, c] + kd[ny - 1, c]) * h2dt / (dy * dy)
-                diag[ny - 1] = 1.0 + aym
-                inf[ny - 1] = -aym
-                f[ny - 1] = (zint[ny - 1, c] + axp * zint[ny - 1, cp]
-                             - (axp + axm) * zint[ny - 1, c] + axm * zint[ny - 1, cm])
-            _solve_tridiagonal(inf, diag, sup, f, res, ny)
-        for r in range(ny):
-            zintp[r, c] = res[r]
 
-    return zintp
+@numba.njit(cache=True)
+def _adi_step(z, kd, dt, dx, dy, fix_r0, fix_rN, fix_c0, fix_cN, wrap_y, wrap_x):
+    """One ADI diffusion step on ``z`` (ny, nx), face diffusivities from the
+    arithmetic mean of ``kd`` (ny, nx): a half-step implicit in x, then the same
+    one on the transposed grid, implicit in y. With all four edges fixed the
+    float operations are the fortran twin's, bit-for-bit; a free edge departs
+    from it (module docstring). Serial (no prange)."""
+    h2dt = 0.5 * dt
+    z = _half_step(z, kd, h2dt, dx, dy, fix_r0, fix_rN, fix_c0, fix_cN, wrap_y, wrap_x)
+    z = _half_step(z.T.copy(), kd.T.copy(), h2dt, dy, dx,
+                   fix_c0, fix_cN, fix_r0, fix_rN, wrap_x, wrap_y)
+    return z.T.copy()
 
 
 def _fixed_flags(ibc):
@@ -226,8 +162,8 @@ def diffuse(elevation, diffusivity, dt, nx, ny, xl, yl, ibc, wrap_y=False,
     fastscapelib boundary code. Mirrors the stock ``LinearDiffusion`` step
     (``fs.diffusion`` on ``fs_context['h']``), the caller derives
     ``erosion = elevation - diffuse(...)``. ``dx = xl/(nx-1)``, ``dy = yl/(ny-1)``.
-    ``wrap_y`` / ``wrap_x`` mark looped (periodic) axes; with neither, the
-    fortran twin, bit-for-bit."""
+    ``wrap_y`` / ``wrap_x`` mark looped (periodic) axes; with all four edges
+    fixed, the fortran twin, bit-for-bit."""
     z = np.ascontiguousarray(np.asarray(elevation, dtype=np.float64).reshape(ny, nx))
     kd = np.ascontiguousarray(
         np.broadcast_to(np.asarray(diffusivity, dtype=np.float64), (ny, nx)))

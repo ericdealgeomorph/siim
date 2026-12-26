@@ -137,16 +137,16 @@ first order in `dx`. The last-node part of the correction applies only to a
 glacier at least 5 nodes long. In mode B, `toe_bed_gate` (on by default) also
 skips it where the bed at that node sits no higher than the bare reach below
 it. On such an overdeepened or flat bed the node takes the uncorrected step,
-which keeps the toe from amplifying into a cycle. With `xi > 0` the steady toe
-sits on an overdeepening, where the gate can hold the mode-B steady state off
-mode A's; the run warns, and `toe_bed_gate=False` drops the gate. Under
-`'scale-coulomb'` with `xi` at most 1/6 the run turns the correction off, with
-a warning. `toe_slope_correction_2d` is an experimental 2D version, off by
-default.
+which keeps the toe from amplifying into a cycle.
 
-In mode B, `H_relax_tau` (off by default) relaxes the ice thickness toward its
-closure over a time τ_H, in years or `'auto'`, which damps terminus cycling and
-keeps the steady state.
+The gate has a price. A steady toe normally sits on such a bed, whatever `xi`
+is, so the gate also acts at steady state and holds mode B a little off mode A.
+The difference shrinks with `dx` and is largest under `'scale-coulomb'`, where
+the glacier's volume is several per cent too large at `dx` = 200 m; there the
+run warns if `xi > 0`. To avoid it, set `toe_bed_gate=False` together with
+`H_relax_tau='auto'`. `H_relax_tau` (mode B, off by default) relaxes the ice
+thickness toward its closure over a time τ_H, in years or `'auto'`, which damps
+terminus cycling and keeps the steady state, so the gate is not needed.
 
 ## Other solver settings
 
@@ -157,9 +157,6 @@ keeps the steady state.
   layer): runs the eroder in parallel with results identical to the serial one.
 - `H_diffusivity` (default off): explicit diffusion of the ice thickness
   (m²/yr), in 2D in modes B and C only.
-- `trunk_surface` is deprecated, off in every mode, and will be removed.
-- `footprint_from_H` and `footprint_width_factor` are experimental controls of
-  the below-ELA ablation footprint.
 
 ## Running the 2D model through xsimlab
 

@@ -90,7 +90,7 @@ def _assert_pair(params, cls=siim2d):
 @pytest.mark.parametrize('mode', ['A', 'B', 'C'])
 def test_driver_matrix(mode, routing, flexure):
     """{A,B,C} x {SFR,dinf} x {flexure off/on}: bit-for-bit at every frame.
-    Mode C = B + carve + the mode-C standard (trunk_surface)."""
+    Mode C = B + carve."""
     _assert_pair(dict(_BASE, mode=mode, flow_routing=routing,
                       flexure=flexure, ice_load=flexure))
 

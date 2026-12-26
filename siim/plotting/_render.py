@@ -2,7 +2,7 @@
 
 Hosts the one notebook slider viewer (``_slider_view``), the colorbar helper,
 the receiver-network helpers, and the numba glacier-field rendering backend:
-rasterizers, soft hillshade, glacier-path tracing, priority-flood lakes,
+rasterizers, soft hillshade, glacier-path tracing, the lake fill,
 variable-sigma smoothing, the diagnostic path overlay, and the footprint
 ice-surface / smoothed-mask helpers. See ``docs/guides/outputs_and_io.md`` for
 the public plotting contract.
@@ -21,13 +21,14 @@ from ..constants import HC_OVER_H
 from .._palette import COLORS
 from .._core.carve import _carve_offsets, _power_dt_2d, _power_dt_2d_periodic
 from .._core.outputs import _donor_lists, _sanitized_receivers
+from .._core.step import _filled_surface_and_mask
 
 __all__ = [
     "_slider_view", "_profile_slider", "_add_colorbar",
     "_sanitized_receivers", "_donor_lists",
     "_smoothed_glacier_paths", "_trace_paths_arrays", "_footprint_ice_surface",
     "_smooth_ice_mask", "_field_ice_mask", "_clean_ice_mask",
-    "_priority_flood", "_shade_rgb_soft", "_shade_stretch", "_ice_ramp",
+    "_lake_fill", "_shade_rgb_soft", "_shade_stretch", "_ice_ramp",
     "ICE_RAMP_STOPS", "_water_flux_ramp",
     "_channel_closure", "_trunk_ribbons", "_thread_cells", "_link_strips",
 ]
@@ -375,134 +376,16 @@ def _trace_paths_arrays(rec_2d, H_2d, area_2d, nx, ny, Lx, Ly, channel_threshold
     return paths, xc, yc, H
 
 
-@numba.njit(cache=True)
-def _priority_flood_kernel(z, wrap_y=False, wrap_x=False):
-    """Priority-flood with an explicit binary min-heap over flat
-    (h, idx) pairs. ~50× faster than the Python heapq version at
-    800×800 (~10 ms vs ~570 ms).
-
-    A looped axis (``wrap_y`` / ``wrap_x``) is NOT seeded as an outlet and its
-    neighbour stencil wraps at the seam, so a depression straddling a periodic
-    seam stays a lake instead of being split and drained out both edges (the
-    same seam-awareness the physics fill / ice footprint use; audit m32).
-    Bit-for-bit with the old kernel when both are False."""
-    ny, nx = z.shape
-    nn = ny * nx
-    filled = z.copy()
-    visited = np.zeros(nn, dtype=np.bool_)
-    heap_h = np.empty(nn, dtype=np.float64)
-    heap_idx = np.empty(nn, dtype=np.int64)
-    n = 0
-
-    # Seed: boundary cells at their own elevation, skipping looped axes (their
-    # seam cells are interior, not outlets).
-    if not wrap_x:
-        for i in range(ny):
-            for col in (0, nx - 1):
-                idx = i * nx + col
-                heap_h[n] = z[i, col]
-                heap_idx[n] = idx
-                visited[idx] = True
-                c = n
-                while c > 0:
-                    p = (c - 1) >> 1
-                    if heap_h[p] > heap_h[c]:
-                        th = heap_h[p]; heap_h[p] = heap_h[c]; heap_h[c] = th
-                        ti = heap_idx[p]; heap_idx[p] = heap_idx[c]; heap_idx[c] = ti
-                        c = p
-                    else:
-                        break
-                n += 1
-    if not wrap_y:
-        j0 = 0 if wrap_x else 1
-        j1 = nx if wrap_x else nx - 1
-        for j in range(j0, j1):
-            for row in (0, ny - 1):
-                idx = row * nx + j
-                heap_h[n] = z[row, j]
-                heap_idx[n] = idx
-                visited[idx] = True
-                c = n
-                while c > 0:
-                    p = (c - 1) >> 1
-                    if heap_h[p] > heap_h[c]:
-                        th = heap_h[p]; heap_h[p] = heap_h[c]; heap_h[c] = th
-                        ti = heap_idx[p]; heap_idx[p] = heap_idx[c]; heap_idx[c] = ti
-                        c = p
-                    else:
-                        break
-                n += 1
-
-    while n > 0:
-        h = heap_h[0]
-        idx = heap_idx[0]
-        n -= 1
-        if n > 0:
-            heap_h[0] = heap_h[n]
-            heap_idx[0] = heap_idx[n]
-            p = 0
-            while True:
-                l = 2 * p + 1
-                r = l + 1
-                sm = p
-                if l < n and heap_h[l] < heap_h[sm]:
-                    sm = l
-                if r < n and heap_h[r] < heap_h[sm]:
-                    sm = r
-                if sm == p:
-                    break
-                th = heap_h[p]; heap_h[p] = heap_h[sm]; heap_h[sm] = th
-                ti = heap_idx[p]; heap_idx[p] = heap_idx[sm]; heap_idx[sm] = ti
-                p = sm
-
-        i = idx // nx
-        j = idx - i * nx
-        # 4-neighbour push (wrapping on looped axes)
-        for k in range(4):
-            if k == 0:
-                ni = i - 1; nj = j
-            elif k == 1:
-                ni = i + 1; nj = j
-            elif k == 2:
-                ni = i; nj = j - 1
-            else:
-                ni = i; nj = j + 1
-            if wrap_y:
-                ni = ni % ny
-            if wrap_x:
-                nj = nj % nx
-            if 0 <= ni < ny and 0 <= nj < nx:
-                nidx = ni * nx + nj
-                if not visited[nidx]:
-                    zn = z[ni, nj]
-                    new_h = h if zn < h else zn
-                    filled[ni, nj] = new_h
-                    visited[nidx] = True
-                    heap_h[n] = new_h
-                    heap_idx[n] = nidx
-                    c = n
-                    while c > 0:
-                        p = (c - 1) >> 1
-                        if heap_h[p] > heap_h[c]:
-                            th = heap_h[p]; heap_h[p] = heap_h[c]; heap_h[c] = th
-                            ti = heap_idx[p]; heap_idx[p] = heap_idx[c]; heap_idx[c] = ti
-                            c = p
-                        else:
-                            break
-                    n += 1
-    return filled
-
-
-def _priority_flood(z, wrap_y=False, wrap_x=False):
-    """Fill closed depressions in a 2D DEM via priority-flood from the grid
-    boundary. Returns a filled DEM ``f`` with ``f >= z`` everywhere. Each
-    interior cell's filled elevation is the lowest spill elevation reachable
-    along any monotonic-ascending path to the grid boundary. Depression
-    cells get ``f > z`` (= the spill / outlet elevation); other cells get
-    ``f == z``. ``wrap_y`` / ``wrap_x`` make a looped axis seam-aware (m32).
-    """
-    return _priority_flood_kernel(np.ascontiguousarray(z, dtype=np.float64),
-                                  wrap_y, wrap_x)
+def _lake_fill(zb, boundary_status):
+    """The bed ``zb`` with its closed depressions filled flat to their spill
+    level, by the fill the model routes on (``_filled_surface_and_mask``, here
+    with ``eps = 0``): from the model's outlets (the 'fixed_value' sides; 'core'
+    sides are interior and looped axes wrap), through all 8 neighbours. A
+    4-neighbour flood shows lakes that the model drains across a diagonal."""
+    z = np.asarray(zb, dtype=np.float64)
+    filled = _filled_surface_and_mask(z, z.shape, boundary_status, eps=0.0)[0].reshape(z.shape)
+    # The fill leaves 1e308 on NaN cells and on any no outlet reaches: no lake.
+    return np.where(filled < 1e300, filled, z)
 
 
 @numba.njit(cache=True)

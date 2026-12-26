@@ -279,6 +279,39 @@ def _lake_px(ax):
     return np.abs(rgb - lake).max(axis=-1) < 1e-9
 
 
+def test_a_plotted_lake_is_a_lake_of_the_models_own_fill():
+    """The display flooded through 4 neighbours on the upsampled bed while the
+    model drains through 8 on its own grid, so 'bedrock+lakes' drew lakes
+    wherever a basin's outlet is diagonal (an ice-free 41 x 41 run: 382 cells
+    drawn, 46 in the model). 'raw' draws the model's lake cells exactly;
+    'smooth' stays within a cell of them."""
+    from siim._core.routing import _priority_flood_eps, d8_interior_mask
+    n, over = 31, 4
+    rng = np.random.default_rng(3)
+    zb = 500.0 + 200.0 * rng.random((n, n))    # rough: many diagonal outlets
+    zb[10:14, 10:14] = 200.0                   # and one real basin
+    fill = np.empty(n * n)
+    _priority_flood_eps(zb.ravel(), n, n,
+                        d8_interior_mask(['fixed_value'] * 4, n, n),
+                        0.0, False, False, fill)
+    lake = fill.reshape(n, n) - zb > 0.5       # lake_min_depth default
+    assert lake[10:14, 10:14].all() and not lake.all()
+
+    _, ax = _known(zb).landscape(field='bedrock+lakes', style='raw')
+    np.testing.assert_array_equal(_lake_px(ax), lake)
+
+    _, ax = _known(zb).landscape(field='bedrock+lakes', oversample=over,
+                                 hillshade=False)
+    wet = _lake_px(ax)
+    np.testing.assert_array_equal(wet[::over, ::over], lake)
+    j, i = np.nonzero(wet)
+    near = np.zeros(j.size, dtype=bool)
+    for dj in (0, over - 1):                   # the corners of its native cell
+        for di in (0, over - 1):
+            near |= lake[(j + dj) // over, (i + di) // over]
+    assert near.all()
+
+
 def test_lakes_are_drawn_on_ice_free_ground_only():
     """'bedrock+lakes' flooded the bare bed whatever the ice, so on a
     glaciated run nearly every lake pixel lay under ice (audit C12). A basin
@@ -567,3 +600,13 @@ def test_one_colour_label_and_width_per_role(models):
         assert len(ela) == 1 and to_hex(ela[0].get_color()) == COLORS['ela']
     fig, _ = two.plot.landscape(style='raw')
     assert fig.get_figwidth() == 12
+
+
+def test_phase_portrait_star_stands_where_the_reference_ice_ends():
+    """The 1D reference's Lt is a drainage distance; the star is drawn on the
+    axis of the run's terminus, which counts from the divide node."""
+    m = Siim1D(dict(nx=501, xo=2000.0, T=1e3, nt=2, nt_out=2, progress_bar=False))
+    a, star = m.analytical, m.plot._analytical_phase_ss()
+    surface, bed = a._analytical_profiles()
+    end = a.x[surface > bed].max()
+    assert end <= star['lt'] <= end + a.dx

@@ -1,4 +1,4 @@
-"""The toe slope correction's law pieces, one source for siim1d and siim2d.
+"""The toe slope correction's law pieces (siim1d).
 
 Near a terminus the steady surface is singular, S ~ Q^-phi_t, and the upwind
 step across it pins the terminus to its cell. :func:`thin_ice_phi` gives the
@@ -22,16 +22,24 @@ def thin_ice_phi(sliding_law, mu_over_nu, xi=0.0):
     ``mu_over_nu``. The erosion-law scale exponent ``xi`` (1D power/Coulomb,
     E carries (Q/Q_XI_REF)^(-xi*ell)) lowers the flux exponent by xi*ell over
     the slope exponent 3*ell/2 (power) or 6*ell/5 (Coulomb), so phi_t by
-    2*xi/3 or 5*xi/6."""
+    2*xi/3 or 5*xi/6. 'scale-coulomb' is the exception: below xi = 2/3 its toe
+    sits at the yield stress, where that ratio does not apply, so phi_t is the
+    steady toe's own -dlnS/dlnQ as Q -> 0 (derived in the branch). For xi of
+    about 0.5 to 0.7 a run's toe cells have not reached that limit (local
+    exponent 0.25 at xi = 5/9, against 1/3): at dx 100 to 400 m the choice
+    moves a glaciated bed by 0.3 to 2 m."""
     if sliding_law == 'power':
         return 1.0 / 3.0 - 2.0 * xi / 3.0
     if sliding_law == 'coulomb':
         return 0.5 - 5.0 * xi / 6.0
     if sliding_law == 'scale-coulomb':
-        # thin toe ice on a gentle slope slides (u_b/u_d = (Lambda_c S)^(-3/2)
-        # large): Q ~ S^(3/2) H^6, kt u_b ~ Q^(2/3) S^(1/2), so E ~ Q^(ell (2/3 - xi))
-        # S^(ell/2) and phi_t = 4/3 - 2 xi (the draft's phi = 2/9 at xi = 5/9)
-        return 4.0 / 3.0 - 2.0 * xi
+        # the steady toe has kt u_b ~ Q^xi (E = U). Below xi = 2/3 ice under yield
+        # slides too slowly for that as Q -> 0 (kt u_b ~ Q^(2/3) S^(1/2) on a gentle
+        # slope, less on a steep one), so it thins at yield, H S = tau_c/(rho g):
+        # H ~ (Q/u_b)^(1/2) where sliding carries the flux, S ~ Q^(-(1 - xi)/2);
+        # past xi = 1/3 deformation does, Q ~ S^3 H^6, S ~ Q^(-1/3). From xi = 2/3
+        # the gentle sliding toe reaches Q = 0 itself: S ~ Q^(2 xi - 4/3)
+        return max((1.0 - xi) / 2.0, 1.0 / 3.0) if xi < 2.0 / 3.0 else 4.0 / 3.0 - 2.0 * xi
     return mu_over_nu
 
 

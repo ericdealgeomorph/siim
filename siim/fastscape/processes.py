@@ -50,12 +50,13 @@ from .._core.flexure import flexure as _inhouse_flexure
 from .._core.hillslope import diffuse as _inhouse_diffuse
 from .._core.step import (
     build_glacial_params, initial_topography, uplift_mask, block_rate, block_uplift,
-    routing_surface, _fabricate_trunk_surface,
+    routing_surface,
     accumulate_glacial_flow, run_modeA_step, _solve_border_H_modeA,
     run_modeB_kernel, carve_bed, route_dinf, route_d8, route_mfd,
     accumulate_sediment, edge_sediment, glacial_flexure_step, transect_flux,
 )
-from .._core.router import check_mfd_config as _check_mfd_config, resolve_trunk_dip_k
+from .._core.router import check_mfd_config as _check_mfd_config
+from .._core.skeleton import last_finite
 
 
 def _scalar_dt(dt):
@@ -203,8 +204,7 @@ class GlacialFlowAccumulator(FlowAccumulator):
     # (No ice_thickness global_ref: glacier width is Hack-area-based, so the
     # accumulator never reads ice thickness; the declaration was dead — audit m25.)
     # Post-tectonics surface (SurfaceToErode -> SurfaceAfterTectonics in the
-    # model): the dynamic surface, never the trunk V (FIREWALL: see
-    # siim._core.driver). Routing + the per-cell glacier-area lengths come from
+    # model): the dynamic surface. Routing + the per-cell glacier-area lengths come from
     # the router's graph; the ELA-relative mass balance b(z) is evaluated one
     # increment lower, on the PRE-uplift climate surface
     # z_clim = surface - surface_upward (below).
@@ -374,6 +374,7 @@ class GlacialSPLBase:
         bs = list(self.border_status)
         self._wrap_x = bs[0] == 'looped'
         self._wrap_y = bs[2] == 'looped'
+        self._bl_prev = -np.inf               # mode B: no water line seen yet
 
     def _resolve_slope_normalise(self):
         """The gamma effective-slope normalisation for this step.
@@ -473,8 +474,7 @@ class GlacialSPLModeB(GlacialSPLBase):
     ``topography`` IS the bed (the derived display surface ``zb + hc_over_H*H``
     is reconstructed by the consumer / plotter). The sub-grid width carve rides
     on the :class:`GlacialSPLModeC` subclass. The router routes on the
-    reconstructed ice surface (:class:`GlacialSurfaceToErode`, or the fabricated
-    trunk V of :class:`TrunkSurfaceToErode`); the kernel rebuilds its own
+    reconstructed ice surface (:class:`GlacialSurfaceToErode`); the kernel rebuilds its own
     ``zs = zb + hc_over_H*H`` for every closure and erosion slope.
     """
 
@@ -512,6 +512,9 @@ class GlacialSPLModeB(GlacialSPLBase):
         else:
             Q_close = self.ice_flux
         self.closure_ice_flux = Q_close
+        # the last finite base level, which a fall is measured from
+        bl_prev = self._bl_prev
+        self._bl_prev = last_finite(self.bl, bl_prev)
         return run_modeB_kernel(
             zb_flat, H_flat, Q_close, self.water_flux,
             self._law_code, self._gp, dt, self.stack, self.receivers,
@@ -520,7 +523,8 @@ class GlacialSPLModeB(GlacialSPLBase):
             self._border_bed_uplift(),
             self.bl, self.flotation_gate, self.flotation_ramp,
             self.parallel_erode, self._wrap_y, self._wrap_x,
-            self._resolve_slope_normalise(), warm_start=self.warm_start)
+            self._resolve_slope_normalise(), warm_start=self.warm_start,
+            bl_prev=bl_prev)
 
     @xs.runtime(args=("step_delta",))
     def run_step(self, dt):
@@ -549,8 +553,7 @@ class GlacialSPLModeC(GlacialSPLModeB):
 
     Everything the citizen does is inherited: ``topography`` IS the tracked bed
     ``zb`` (bed memory; no flicker, no ``bedrock_surface`` output), the router
-    routes on the reconstructed ice surface or the fabricated trunk V (mode C's
-    default, :class:`TrunkSurfaceToErode`) while the kernel rebuilds its own
+    routes on the reconstructed ice surface while the kernel rebuilds its own
     ``zs`` for every slope, and ``erosion == denudation == delta-zb``
     so fastscape finalizes ``zb_new = zb + uplift - delta-zb``. This subclass
     runs the UNCHANGED mode-B kernel and then carves the sub-grid footprint into
@@ -631,8 +634,7 @@ class GlacialSurfaceToErode(SurfaceAfterTectonics):
 
         ``elevation = (post-uplift bed zb) + hc_over_H * H_lag``  = ``zs``
 
-    i.e. the ice surface the flow router stacks on (unless a ``router_surface``
-    provider such as :class:`TrunkSurfaceToErode` replaces it) and the mass
+    i.e. the ice surface the flow router stacks on and the mass
     balance reads. ``bed_elevation`` publishes the post-uplift bed alone, which
     :class:`GlacialHillslopeDiffusion` diffuses (since 0.11.0). The uplift add is inherited (no
     explicit ``+uplift``); H is
@@ -660,135 +662,6 @@ class GlacialSurfaceToErode(SurfaceAfterTectonics):
         self.bed_elevation = self.elevation
         self.elevation = routing_surface(self.elevation, self.hc_over_H,
                                          self.ice_thickness)
-
-
-# The dip input of both trunk-surface classes (they differ only in its default).
-_TRUNK_DIP_K_DOC = (
-    "Cross-valley dip slope factor k_dip: S_c = k_dip * S_v(s), S_v the local "
-    "down-valley surface slope; D8 convergence needs k_dip > 0.414. The "
-    "default is router-derived: 1.0 (constants.TRUNK_DIP_K_MFD) when "
-    "glacial_processes builds the model for routing='mfd', 0.6 "
-    "(constants.TRUNK_DIP_K) otherwise; an explicit value wins.")
-
-
-@xs.process
-class TrunkSurfaceToErode(GlacialSurfaceToErode):
-    """Fabricated trunk-surface routing (mode B/C, ``trunk_surface``; off by
-    default since 0.11.0, deprecated and to be removed).
-
-    A trunk glacier of mean thickness H occupies width ``W = alpha_g*H`` —
-    routinely several cells — but the flow graph carries its ice down 2-3
-    *parallel* chains, each with its own diluted ``ice_flux`` and its own closure
-    H, understating the trunk H. This provider replaces the plain reconstructed
-    ice surface (``zb + hc*H``, :class:`GlacialSurfaceToErode`) with a
-    **fabricated** surface that has a LINEAR cross-valley dip toward the trunk
-    centerline, published as ``routing_elevation`` in the ``router_surface``
-    group, which the in-house routers route on in place of ``elevation``. Flow
-    converges onto the centerline chain — its raw accumulated flux then IS the
-    full cross-section discharge (no accounting correction needed).
-    ``elevation`` stays the dynamic ``zb + hc*H``.
-
-    Fabrication (per-step, from LAGGED closure-H — this provider runs before the
-    router). The power transform the carve uses gives footprint membership
-    ``D < 0`` and per-cell source ``SRC`` (the thickest disc wins — the
-    medial-axis-transform inversion). For a footprint cell ``i`` with source
-    ``s`` (whose disc radius ``R_s = alpha_g*H_s/2 > cell``)::
-
-        zs_geo(i) = zs_dyn(s) + S_c(s) * (d_i - R_s)
-
-    with ``d_i`` the distance to the source (``d_i^2 = D_i + R_s^2``, from the
-    transform), ``zs_dyn(s) = zb_s + hc*H_s`` the source's own dynamic surface,
-    and ``S_c(s) = trunk_dip_k * max(|grad zs_dyn|(s), TRUNK_DIP_FLOOR)`` the
-    cross-slope (0 at the rim ``d = R_s``, ``-S_c*R_s`` at the axis). The routing
-    value inside a footprint is ``max(zs_geo, zb)`` — bare cells / nunataks
-    present their rock (routing goes around them); a footprint cell's own
-    dynamic ice column is deliberately IGNORED (its ice is part of the trunk;
-    taking a max with it would re-erect a spine). Outside footprints the surface
-    is the dynamic ``zb + hc*H`` unchanged.
-
-    The fabricated surface builds the router graph alone (FIREWALL: see
-    ``siim._core.driver``). A flank cell routed to a taller centerline hits the
-    well-posed negative-``a`` (from-a) branch, bounded by flux. The dip is a
-    routing numerics device (like the priority-flood eps), not physics.
-
-    The dip is the ``trunk_dip_k`` input, resolved and validated at initialize
-    by :func:`siim._core.router.resolve_trunk_dip_k` against the class's
-    ``_dip_routing`` (never by reading the router, which would make the cycle
-    ``surf2erode -> flow -> surf2erode``): ``None`` is the router's default, an
-    explicit value (siim2d passes the resolved number) wins, and a NaN or
-    negative dip is refused.
-    """
-
-    _dip_routing = 'single'    # the dip default's router (resolve_trunk_dip_k)
-
-    alpha_g       = xs.foreign(GlacialLaw, 'alpha_g', intent='in')
-    shape         = xs.foreign(RasterGrid2D, 'shape')
-    _dx_cell      = xs.foreign(RasterGrid2D, 'dx')
-    _dy_cell      = xs.foreign(RasterGrid2D, 'dy')
-    border_status = xs.foreign(BorderBoundary, 'border_status')
-    routing_elevation = xs.variable(
-        dims=('y', 'x'), intent='out', groups='router_surface',
-        description="The fabricated trunk V, the surface the in-house routers "
-                    "route on (the router graph alone)")
-    trunk_dip_k = xs.variable(default=_constants.TRUNK_DIP_K,
-                              description=_TRUNK_DIP_K_DOC)
-    trunk_dip_floor = xs.variable(
-        default=_constants.TRUNK_DIP_FLOOR,
-        description="Down-valley slope floor (m/m) for flat reaches, so the dip "
-                    "still beats routing ties; default constants.TRUNK_DIP_FLOOR.")
-
-    def initialize(self):
-        bs = list(self.border_status)          # [left, right, top, bottom]
-        self._wrap_x = bs[0] == 'looped'
-        self._wrap_y = bs[2] == 'looped'
-        ny, nx = int(self.shape[0]), int(self.shape[1])
-        # Non-looped domain edges are base-level borders (self-receiving under the
-        # router): excluded as seeds AND left at the dynamic surface (never
-        # fabricated) — mirrors the carve's border exclusion.
-        border = np.zeros((ny, nx), dtype=bool)
-        if bs[0] != 'looped':
-            border[:, 0] = True
-        if bs[1] != 'looped':
-            border[:, -1] = True
-        if bs[2] != 'looped':
-            border[0, :] = True
-        if bs[3] != 'looped':
-            border[-1, :] = True
-        self._border = border.ravel()
-        self._offsets = np.empty((ny, nx))
-        # finite and >= 0, None = the router-derived default (audit #46)
-        self._trunk_dip_k = resolve_trunk_dip_k(self.trunk_dip_k, self._dip_routing)
-        self._D = np.empty((ny, nx))
-        self._SRC = np.empty((ny, nx), dtype=np.int64)
-
-    def run_step(self):
-        # 1. Dynamic surface zs_dyn = post-uplift bed + hc*H (the parent).
-        super().run_step()
-        ny, nx = int(self.shape[0]), int(self.shape[1])
-        hc = float(self.hc_over_H)
-        zs_dyn = np.asarray(self.elevation, dtype=np.float64).reshape(ny, nx)
-        H = np.asarray(self.ice_thickness, dtype=np.float64).reshape(ny, nx)
-        zb = zs_dyn - hc * H                         # post-uplift bed (exact)
-        # 2. Fabricate the V-dipped trunk surface (see the helper) as the
-        #    router's input; ``elevation`` stays zs_dyn.
-        self.routing_elevation = _fabricate_trunk_surface(
-            zs_dyn, zb, H, self._border.reshape(ny, nx), float(self.alpha_g),
-            float(self._dx_cell), float(self._dy_cell),
-            self._trunk_dip_k, self.trunk_dip_floor,
-            self._offsets, self._D, self._SRC, self._wrap_y, self._wrap_x)
-
-
-@xs.process
-class _MfdTrunkSurfaceToErode(TrunkSurfaceToErode):
-    """:class:`TrunkSurfaceToErode` with the MFD dip default
-    (``constants.TRUNK_DIP_K_MFD``): :func:`siim.fastscape.glacial_processes`
-    fills the ``surf2erode`` slot with it under ``routing='mfd'``. The input
-    keeps its name, ``surf2erode__trunk_dip_k``."""
-
-    _dip_routing = 'mfd'
-
-    trunk_dip_k = xs.variable(default=_constants.TRUNK_DIP_K_MFD,
-                              description=_TRUNK_DIP_K_DOC)
 
 
 @xs.process
@@ -893,18 +766,12 @@ class GlacialFlexure(Flexure):
     erosion = xs.foreign(GlacialSPLBase, 'denudation')
     ice_thickness = xs.foreign(GlacialSPLBase, 'ice_thickness', intent='in')
     alpha_g = xs.foreign(GlacialLaw, 'alpha_g', intent='in')
-    cell_area = xs.foreign(RasterGrid2D, 'cell_area')
     border_status = xs.foreign(BorderBoundary, 'border_status')
     ice_load = xs.variable(default=_constants.ICE_LOAD, description="Include the per-step glacial ice "
         "load (each channel's cross-section alpha_g*H**2 over its footprint) in the flexural plate "
         "load (true glacial isostatic adjustment). False = erosional/tectonic unloading "
         "only (the pre-GIA behaviour; isolate the ice contribution or reproduce runs "
         "saved before the ice load).")
-    numerics_backend = xs.variable(
-        default=_constants.NUMERICS_BACKEND,
-        description="Plate-solve backend: 'inhouse' (siim scipy.fft native-grid "
-        "solve, fixes the fortran pihy anisotropy bug) — the only accepted "
-        "value since the 0.9.1 standalone flip. See constants.NUMERICS_BACKEND.")
 
     def initialize(self):
         self._col_prev = np.zeros(self.shape)
@@ -912,27 +779,13 @@ class GlacialFlexure(Flexure):
         self._wrap_x = bs[0] == 'looped'
         self._wrap_y = bs[2] == 'looped'
 
-    def _flexure_solve(self):
-        """Return the biharmonic plate solve callable, validating the backend
-        value (a typo like 'fortan' must raise the same ValueError the siim2d /
-        glacial_processes entry points give, not silently run in-house). The
-        in-house solve keeps step.py framework-free; the retired 'fortran'
-        fs.flexure arm was deleted at the 0.9.1 standalone flip."""
-        if self.numerics_backend != 'inhouse':
-            raise ValueError("numerics_backend must be 'inhouse' (the retired "
-                             "'fortran' backend was removed at the 0.9.1 "
-                             f"standalone flip), got {self.numerics_backend!r}")
-        return _inhouse_flexure
-
     def run_step(self):
-        # The biharmonic plate solve is the injected seam (fortran fs.flexure or
-        # the in-house scipy.fft solve); everything else is framework-free.
         self.rebound, self._col_prev = glacial_flexure_step(
             self.elevation, self.erosion, self.surface_upward,
-            self.ice_thickness, self.alpha_g, self.cell_area,
+            self.ice_thickness, self.alpha_g,
             self.lithos_density, self.asthen_density, self.e_thickness,
             self.ibc, self.shape, self.length, self._col_prev, self.ice_load,
-            self._flexure_solve(), wrap_y=self._wrap_y, wrap_x=self._wrap_x)
+            _inhouse_flexure, wrap_y=self._wrap_y, wrap_x=self._wrap_x)
 
 
 @xs.process
@@ -945,7 +798,7 @@ class HillslopeDiffusion:
     :class:`GlacialHillslopeDiffusion`, which reads the post-uplift bed) + the
     ``diffusivity`` input, writes the per-step
     ``erosion`` into the ``"erosion"`` group — so it drops into the ``'diffusion'``
-    model slot when ``numerics_backend='inhouse'``. The unconditionally-stable ADI
+    model slot. The unconditionally-stable ADI
     solve (:func:`siim._core.hillslope.diffuse`) is bit-for-bit with the fortran
     for the uniform ``kd`` siim uses on grids with no looped axis; a looped axis
     is periodic there (the fortran made it a no-flux wall). Boundary handling
@@ -1001,11 +854,8 @@ class _InhouseRouterShell(FlowRouter):
     so they are zeroed to keep the (unused) foreign targets well-formed. Basin is
     overridden as an on_demand returning the in-house outlet labeling.
 
-    The directions come off the ``router_surface`` group's member when a
-    process publishes one (:class:`TrunkSurfaceToErode`'s V), else off
-    ``elevation`` (FIREWALL: see ``siim._core.driver``)."""
+    The directions come off ``elevation``."""
 
-    router_surface = xs.group('router_surface')
     dx = xs.foreign(RasterGrid2D, 'dx')
     dy = xs.foreign(RasterGrid2D, 'dy')
     border_status = xs.foreign(BorderBoundary, 'border_status')
@@ -1021,14 +871,6 @@ class _InhouseRouterShell(FlowRouter):
         """Return ``(receivers, weights, lengths, nb_receivers, stack, basin)``.
         Implemented by the concrete SFR / D-inf subclass."""
         raise NotImplementedError
-
-    def _router_input(self):
-        """The surface the directions come off (see the class docstring)."""
-        surfaces = list(self.router_surface)
-        if len(surfaces) > 1:
-            raise ValueError("at most one process may publish a "
-                             f"'router_surface' variable, got {len(surfaces)}")
-        return next(iter(surfaces), self.elevation)
 
     def run_step(self):
         # Keep the shared fortran-context surface in sync (the base FlowRouter
@@ -1056,15 +898,14 @@ class _InhouseRouterShell(FlowRouter):
 class D8FlowRouter(_InhouseRouterShell):
     """In-house D8 single-flow router (S4) — the framework-free replacement for
     fastscape's fortran ``SingleFlowRouter`` (``fs.flowroutingsingleflowdirection``).
-    Fills the ``flow`` slot when ``routing='single'`` and
-    ``router_backend='inhouse_d8'``. Produces the SFR bundle (1D receivers /
+    Fills the ``flow`` slot when ``routing='single'``. Produces the SFR bundle (1D receivers /
     lengths, all-ones weights / nb_receivers, outlet-first stack) via
     :func:`siim._core.step.route_d8` on the eps-filled surface; basin labeled by
     outlet index. The routing delta vs the fortran SFR is confined to
     depression/tie cells (behavioral/attractor gate)."""
 
     def _route(self):
-        return route_d8(self._router_input(), self.shape, self.dx, self.dy,
+        return route_d8(self.elevation, self.shape, self.dx, self.dy,
                         self.border_status)
 
 
@@ -1095,7 +936,7 @@ class DinfFlowRouter(_InhouseRouterShell):
     """
 
     def _route(self):
-        return route_dinf(self._router_input(), self.shape, self.dx, self.dy,
+        return route_dinf(self.elevation, self.shape, self.dx, self.dy,
                           self.border_status)
 
 
@@ -1112,8 +953,7 @@ class MfdFlowRouter(_InhouseRouterShell):
 
     Built for the ice-sheet regime, where D8/D-inf make the flow graph a step
     function of the surface and the mode-B loop limit-cycles; it runs in
-    valleys too (mode C, the carve and :class:`TrunkSurfaceToErode`, dip per
-    :func:`siim._core.router.resolve_trunk_dip_k`). The coherence guards live in
+    valleys too (mode C and the carve). The coherence guards live in
     :func:`siim._core.router.check_mfd_config` and are enforced here (square
     cells), in :class:`siim.fastscape.GlacialSPLBase` (transect closure) and in
     :func:`siim.fastscape.glacial_processes` (mode).
@@ -1128,5 +968,5 @@ class MfdFlowRouter(_InhouseRouterShell):
 
     def _route(self):
         _check_mfd_config('mfd', dx=self.dx, dy=self.dy)
-        return route_mfd(self._router_input(), self.shape, self.dx, self.dy,
+        return route_mfd(self.elevation, self.shape, self.dx, self.dy,
                          self.border_status, self.mfd_exponent)

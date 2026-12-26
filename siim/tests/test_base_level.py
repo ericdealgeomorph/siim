@@ -9,6 +9,8 @@ Gates for the ``bl`` (water-line datum) forcing:
   launches a knickpoint at the outlet that migrates upstream at the analytical
   stream-power celerity ``n*Ko*Qf^m*S^(n-1)`` (Whipple & Tucker 1999; n=1 ->
   slope-independent ``Ko*Qf^m``).
+* **BL(t) fall, mode B** — an ice-free outlet at or below the old water line
+  goes down with it, and nothing else does.
 * **BL rise floods the erosion view** — raising ``bl`` above the surface
   suppresses all incision below the new datum (beds only uplift), in BOTH 1D and
   2D SFR, while the interior output still reports the true (unfloored) state.
@@ -98,19 +100,20 @@ def test_bl_zero_bit_for_bit_2d(routing, law):
 
 # --- BL(t) knickpoint: migration at the stream-power celerity ---------------
 
-def test_bl_knickpoint_celerity_mode_a_1d():
+@pytest.mark.parametrize('mode', ['A', 'B'])
+def test_bl_knickpoint_celerity_1d(mode):
     """A step DROP in bl launches a knickpoint that migrates upstream at the
     detachment-limited celerity C = n*Ko*Qf^m*S^(n-1) (n=1 -> Ko*Qf^m). The
     half-amplitude front (the wave's characteristic point) is tracked over a
     mid-domain window and its travel time is compared to the celerity integral
     Int ds/C — pure fluvial (zELA huge -> no ice), mode A (bl anchors the
-    outlet as the Dirichlet datum)."""
+    outlet as the Dirichlet datum) and mode B (the outlet follows bl down)."""
     nt, drop_step, dbl = 4001, 1000, -40.0
     bl = np.zeros(nt); bl[drop_step:] = dbl
     p = dict(U=1e-3, P=1.0, beta=1e-2, Ko=4e-6, n=1, m=0.5, nu=2, ce=1e-5,
              sliding_law='eff-exp', zELA=1e5, L=5e4, xo=1e3, k_h=5, d=2,
              sigma=0.5, k=1, T=1.2e7, nt=nt, nt_out=801, dx=100.0,
-             left_bc='reflecting', right_bc='base_level', mode='A',
+             left_bc='reflecting', right_bc='base_level', mode=mode,
              progress_bar=False, bl=bl)
     m = siim1d(p); m.run()
     x, t, z, Qf = m.x, m.output_times, m.z_out, m.Qf_out   # x = distance from outlet
@@ -287,6 +290,151 @@ def test_water_display_floors_at_bl_1d(bl_val):
     assert not wet2[nx-1]
 
 
+# --- falling bl: ice-free outlets at or below the old water line follow it ----
+
+_FALL = -200.0
+
+
+def _p2d_fluvial(**ov):
+    """Ice-free 2D block, graded to 0 on all four sides unless a start is given."""
+    return _p2d(**{**dict(U=1e-3, zELA=1e5, P=1, Ko=2e-5, T=4e4, nt=21, nt_out=3,
+                          nx=21, ny=21, seed=1, noise_amplitude=0), **ov})
+
+
+def _ring(shape):
+    ring = np.ones(shape, dtype=bool)
+    ring[1:-1, 1:-1] = False
+    return ring
+
+
+def _graded_bed(n=21):
+    """A tent rising from 0 at the edges, with some relief."""
+    s = np.sin(np.pi * np.arange(n) / (n - 1))
+    s[-1] = 0.0
+    y, x = np.mgrid[:n, :n]
+    return 300.0 * np.outer(s, s) * (1.0 + 0.2 * np.sin(1.7 * x + 0.9 * y))
+
+
+@pytest.mark.pin
+@pytest.mark.parametrize('mode, routing', [('B', 'single'), ('B', 'dinf'), ('B', 'mfd'),
+                                           ('C', 'single'), ('C', 'mfd'), ('D', 'mfd')])
+def test_bl_fall_equals_a_start_at_the_new_datum_2d(mode, routing, both_drivers):
+    """A step fall of ``bl`` in mode B is a start whose outlet ring already
+    stands at the new datum, bit for bit: a route through the same code with
+    no fall in it. The outlets drop inside the kernel, after the step's
+    routing, so MFD splits that one step's flow on the old outlets: 1.4 m of the
+    200 m here, falling with dt (0.4 m at dt/4). D = 0, as the hillslopes also see the
+    old outlets for that step (0.4 mm)."""
+    if both_drivers == 'xsimlab' and routing == 'mfd':
+        pytest.skip("MFD and mode D are in-house-driver only")
+    bed = _graded_bed()
+    cfg = _p2d_fluvial(mode=mode, flow_routing=routing, D=0.0)
+    first = siim2d(dict(cfg, initial_topography=bed, T=2e3, nt=2, nt_out=2)); first.run()
+    lowered = np.array(first.zb_out[-1])
+    lowered[_ring(lowered.shape)] = _FALL
+    twin = siim2d(dict(cfg, initial_topography=lowered, bl=_FALL, T=3.8e4, nt=20, nt_out=2))
+    twin.run()
+    bl = np.full(21, _FALL); bl[0] = 0.0                  # the fall is step 1's
+    fall = siim2d(dict(cfg, initial_topography=bed, bl=bl, nt_out=2)); fall.run()
+    still = siim2d(dict(cfg, initial_topography=bed, nt_out=2)); still.run()
+    np.testing.assert_allclose(fall.zb_out[-1], twin.zb_out[-1], rtol=0,
+                               atol=2.0 if routing == 'mfd' else 0.0)
+    assert (still.zb_out[-1] - fall.zb_out[-1])[1:-1, 1:-1].max() > 50.0   # it went upstream
+
+
+@pytest.mark.pin
+@pytest.mark.parametrize('dim', ['1d', '2d'])
+def test_bl_fall_leaves_a_high_edge_alone(dim):
+    """An outlet above the old water line (a DEM edge) does not move when bl
+    falls: the run is the constant-bl run, bit for bit."""
+    if dim == '1d':
+        def run(bl):
+            m = siim1d(_p1d(zELA=1e5, mode='B', bl=bl, T=6e4, nt=61,
+                            initial_topography=np.linspace(800.0, 100.0, 501)))
+            m.run()
+            return m.zb_out
+        nt = 61
+    else:
+        bed, nt = _graded_bed() + 100.0, 21
+
+        def run(bl):
+            m = siim2d(_p2d_fluvial(bl=bl, initial_topography=bed)); m.run()
+            return m.zb_out
+    np.testing.assert_array_equal(run(np.linspace(0.0, -150.0, nt)), run(0.0))
+
+
+@pytest.mark.pin
+def test_bl_fall_rule_by_outlet_state():
+    """The rule itself, node by node: at or below the old datum and ice-free,
+    an outlet above the new datum moves to it; one still under water, one
+    above the old datum, one under ice and the interior stay; a rise or a
+    constant bl moves nothing."""
+    from siim._core.skeleton import _outlets_follow_bl
+    zb0 = np.array([0.0, -30.0, -90.0, 5.0, 0.0, -10.0])
+    H = np.array([0.0, 0.0, 0.0, 0.0, 40.0, 0.0])
+    rec = np.array([0, 1, 2, 3, 4, 0])                     # node 5 is interior
+    old, new = np.zeros(6), np.full(6, -60.0)
+    zb = zb0.copy(); _outlets_follow_bl(zb, H, rec, new, old)
+    np.testing.assert_array_equal(zb, [-60.0, -60.0, -90.0, 5.0, 0.0, -10.0])
+    for bl, bl_prev in ((old, new), (old, old)):
+        zb = zb0.copy(); _outlets_follow_bl(zb, H, rec, bl, bl_prev)
+        np.testing.assert_array_equal(zb, zb0)
+
+
+@pytest.mark.parametrize('dim', ['1d', '2d'])
+def test_bl_fall_and_recovery_cycle(dim):
+    """A fall and rise back: the outlets sit at the lowstand, recover toward
+    the old datum no faster than uplift, and stand on it again at the end."""
+    nt = 201
+    bl = np.interp(np.arange(nt), [0, 20, 40, 60, nt - 1], [0, -40, -40, 0, 0])
+    if dim == '1d':
+        m = siim1d(_p1d(zELA=1e5, mode='B', bl=bl, T=2e5, nt=nt, nt_out=nt)); m.run()
+        outlet = m.zb_out[-1]
+    else:
+        m = siim2d(_p2d_fluvial(bl=bl, T=2e5, nt=nt, nt_out=nt,
+                                initial_topography=_graded_bed())); m.run()
+        ring = _ring(m.zb_out[0].shape)
+        outlet = m.zb_out[:, ring].max(axis=1)
+        np.testing.assert_array_equal(outlet, m.zb_out[:, ring].min(axis=1))
+    assert outlet.min() == -40.0
+    assert np.diff(outlet).max() <= 1.0 + 1e-9             # U * dt
+    assert outlet[-1] == 0.0
+
+
+@pytest.mark.pin
+@pytest.mark.parametrize('case', ['1d_A', '1d_B', 'single', 'dinf', 'mfd', 'fluvial_only',
+                                  'per_side'])
+def test_no_water_for_a_while_moves_no_outlet(case, both_drivers):
+    """``bl = -inf`` (no water) leaves the outlets where they are, and a later
+    finite ``bl`` is compared with the last finite one: the run is the one with
+    that value held through the gap, bit for bit."""
+    if both_drivers == 'xsimlab' and case in ('mfd', 'fluvial_only', 'per_side'):
+        pytest.skip("in-house driver only")
+    held = np.repeat([0.0, -30.0, -30.0, -80.0], [4, 3, 8, 6])
+    dry = held.copy(); dry[7:15] = -np.inf
+
+    def run(bl):
+        if case.startswith('1d'):
+            m = siim1d(_p1d(zELA=1e5, mode=case[-1], bl=bl, T=4e4, nt=21))
+        else:
+            ov = {'fluvial_only': dict(fluvial_only=True), 'per_side': dict(bl={'left': bl})}
+            m = siim2d(_p2d_fluvial(**{'bl': bl, 'initial_topography': _graded_bed(),
+                                       **ov.get(case, dict(flow_routing=case))}))
+        m.run()
+        return m.zb_out
+    zb = run(dry)
+    assert zb[-1].min() == -80.0
+    np.testing.assert_array_equal(zb, run(held))
+
+
+def test_no_water_under_ice_stays_finite():
+    """The same step to -inf with ice at the outlets."""
+    bl = np.zeros(21); bl[10:] = -np.inf
+    m = siim2d(_p2d_fluvial(zELA=50.0, bl=bl, initial_topography=_graded_bed())); m.run()
+    assert (m.H_out[-1][_ring(m.H_out[-1].shape)] > 0.0).any()
+    assert np.isfinite(m.zb_out).all() and np.isfinite(m.H_out).all()
+
+
 # --- PER-SIDE bl: one water datum per fixed_value outlet --------------------
 
 def _p2d_sides(**ov):
@@ -386,6 +534,24 @@ def test_bl_per_side_ice_free_border_recovery_2d(both_drivers):
     np.testing.assert_array_equal(sides.zb_out[-1][:, -1], 1000.0)  # clamped at bl
     np.testing.assert_array_equal(sides.zb_out[-1][:, 0], 0.0)      # own datum
     np.testing.assert_array_equal(control.zb_out[-1][:, -1], 900.0)  # no recovery
+
+
+@pytest.mark.pin
+@pytest.mark.parametrize('routing', ['single', 'dinf'])
+def test_bl_per_side_fall_moves_only_its_own_side(routing, both_drivers):
+    """A fall on the left takes the left outlets down and no others; a drowned
+    outlet the falling water line reaches emerges at it."""
+    if both_drivers == 'xsimlab':
+        pytest.skip("per-side bl is in-house-driver only (scalar adapter input)")
+    bed = np.broadcast_to(np.abs(np.linspace(-150.0, 150.0, 21))[None], (21, 21))
+    bed = 150.0 - bed
+    bed[5, 0] = -100.0                                     # drowned until bl = -100
+    m = siim2d(_p2d_fluvial(boundary_status=['fixed_value', 'fixed_value', 'looped', 'looped'],
+                            flow_routing=routing, initial_topography=bed, border_bed_uplift=0.0,
+                            bl={'left': np.linspace(0.0, -160.0, 21), 'right': 0.0}))
+    m.run()
+    np.testing.assert_array_equal(m.zb_out[-1][:, 0], -152.0)   # the last step's datum
+    np.testing.assert_array_equal(m.zb_out[-1][:, -1], 0.0)
 
 
 # Synthetic one-row SFR graph: two basins draining to opposite border outlets

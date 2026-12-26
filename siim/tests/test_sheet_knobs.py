@@ -13,8 +13,7 @@ diffusion keep the unfiltered surface.
 Gates here:
 
 * **defaults** — explicit ``(1, 1.0)`` equals the unparameterised model on every
-  output, plus the independent pre-change anchor (the 8e0315f fingerprints,
-  skipped when that private baseline is absent);
+  output;
 * **identities** — equal-work groupings of the damped move agree exactly;
 * **parity** — the production loop reproduces the sheet-harness recipe
   (`docs/dev/ice_sheet_dome_probes/sheet_recipe_study.py::recipe_update`)
@@ -29,18 +28,13 @@ Gates here:
   (`docs/dev/sheet_smoother_choice.md`: surface target, triangular kernel, no
   window floor) against the definition transcribed here, preserves dry and
   sub-threshold cells exactly, commutes with a seam shift on looped axes, and
-  at f = 2 reaches only the router (the FIREWALL pin); the fabricated trunk
-  surface is pinned the same way;
+  at f = 2 reaches only the router (the FIREWALL pin);
 * **guards** — mode A and the xsimlab adapter refuse non-defaults, f > 0 is
-  refused on a non-square grid and with ``trunk_surface``, and the
+  refused on a non-square grid, and the
   validation rejects bools, fractions, out-of-range omega and non-finite values.
 """
-import hashlib
-import json
 import math
-import os
 from fractions import Fraction
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -48,8 +42,7 @@ import pytest
 from siim import constants as _constants
 from siim._core.router import InhouseRouter
 from siim._core.step import (accumulate_glacial_flow, filter_routing_surface,
-                             routing_surface, run_modeB_kernel, transect_flux,
-                             _triangular_axis, _triangular_level)
+                             routing_surface, run_modeB_kernel, transect_flux)
 from siim.siim2d import siim as siim2d
 
 
@@ -63,7 +56,7 @@ _PHYSICS = dict(U=1e-3, zELA=150, beta=1e-2, P=2, alpha_g=12, Ko=2e-6, n=1,
 
 _SHEET = dict(_PHYSICS, T=6e3, nt=7, nt_out=4, Lx=1e4, Ly=1e4, nx=21, ny=21,
               boundary_status=['fixed_value'] * 4, mode='B', flow_routing='mfd',
-              trunk_surface=False, parallel_erode=False)
+              parallel_erode=False)
 
 _VALLEY = dict(_PHYSICS, T=6e3, nt=7, nt_out=4, Lx=1.2e4, Ly=1.2e4, nx=25, ny=25,
                boundary_status=['fixed_value', 'fixed_value', 'looped', 'looped'],
@@ -85,11 +78,6 @@ _NON_DEFAULT = [dict(inner_passes=2), dict(inner_relax=0.5)]
 _OUT_ARRAYS = ('H_out', 'z_out', 'zb_out', 'Qg_out', 'Qf_out', 'area_out',
                'denudation_out', 'erosion_rate_out', 'receivers_out',
                'lengths_out', 'stack_out', 't_out')
-
-# The coverage a present pre-change fingerprint manifest must carry (the
-# captured fixture, with all 12 of ``_OUT_ARRAYS``).
-# gate: the mode-C D8 valley capture ran routing_relax 0.5, removed 2026-11-04
-_FINGERPRINT_CASES = ('modeB_mfd_sheet',)
 
 
 def _run(base, **kw):
@@ -179,16 +167,9 @@ class _Oracle:
         self.filtered_cells = 0
         self.uplift = cfg.uplift_fn(0, self.dt)
         assert not self.uplift.any(), "the parity fixture must not uplift"
-        self._router = InhouseRouter([cfg.ny, cfg.nx], model.boundary_status,
-                                     model.flow_routing, cfg.dx, cfg.dy,
-                                     model.mfd_exponent)
-
-    def __enter__(self):
-        self.route = self._router.__enter__()
-        return self
-
-    def __exit__(self, *exc):
-        return self._router.__exit__(*exc)
+        self.route = InhouseRouter([cfg.ny, cfg.nx], model.boundary_status,
+                                   model.flow_routing, cfg.dx, cfg.dy,
+                                   model.mfd_exponent)
 
     def F(self, x, dt_pass):
         cfg, shape = self.cfg, self.shape
@@ -236,62 +217,6 @@ def test_explicit_defaults_are_the_unparameterised_model(base):
         'sediment_flux_out', 'eroded_volume_out', 'rebound_out'))  # absent on the sheet: skipped
 
 
-def _sha(a):
-    a = np.ascontiguousarray(a)
-    h = hashlib.sha256()
-    h.update(str(a.dtype).encode())
-    h.update(str(a.shape).encode())
-    h.update(a.tobytes())
-    return h.hexdigest()
-
-
-def _fingerprint_path():
-    env = os.environ.get('SIIM_FINGERPRINTS_JSON')
-    if env:
-        return Path(env)
-    root = Path(__file__).resolve().parents[2]
-    return root / '.scratch' / 'reference-8e0315f' / 'fingerprints.json'
-
-
-@pytest.mark.pin
-def test_prechange_fingerprints():
-    """The independent pre-change anchor: the shipped-default mode-B MFD sheet
-    captured before this feature existed still hashes bit-for-bit (the
-    manifest's mode-C D8 valley ran ``routing_relax``, since removed).
-    Default-vs-explicit-default alone proves parameter equivalence, not
-    preservation of the algorithm — both arms can share a new bug.
-
-    Private baseline (``.scratch/`` is untracked and unexported): skipped when
-    absent, pointed at by ``SIIM_FINGERPRINTS_JSON`` otherwise. A manifest that
-    IS present must carry the full coverage — iterating whatever it happens to
-    hold lets an empty one report success."""
-    # gate: same expectation (every fingerprint still hashes), now driven from
-    # the REQUIRED case/array names instead of the manifest's own keys — astra:
-    # `{"cases": {}}` and an empty `arrays` mapping both passed silently.
-    path = _fingerprint_path()
-    if not path.is_file():
-        pytest.skip(f"no pre-change fingerprint baseline at {path}")
-    ref = json.loads(path.read_text())
-    missing = set(_FINGERPRINT_CASES) - set(ref['cases'])
-    assert not missing, f"{path}: fingerprint cases missing: {sorted(missing)}"
-    for name in _FINGERPRINT_CASES:
-        case = ref['cases'][name]
-        missing = set(_OUT_ARRAYS) - set(case['arrays'])
-        assert not missing, f"{path}: {name} fingerprints missing: {sorted(missing)}"
-        kwargs = {k: (np.asarray(v['__ndarray__'])
-                      if isinstance(v, dict) and '__ndarray__' in v else v)
-                  for k, v in case['kwargs'].items()}
-        # the captures ran one fresh pass;
-        # (1, 1.0) restores the mode-B model of its day
-        kwargs = {'inner_passes': _constants.INNER_PASSES, 'inner_relax': _constants.INNER_RELAX, **kwargs}
-        m = siim2d(kwargs)
-        m.run()
-        for array in _OUT_ARRAYS:
-            got = getattr(m, array)
-            assert _sha(got) == case['arrays'][array]['sha256'], (
-                f"{name}.{array} changed against the pre-change baseline")
-
-
 # ---------------------------------------------------------------------------
 # (b0) Identities.
 # ---------------------------------------------------------------------------
@@ -328,13 +253,13 @@ def test_harness_recipe_parity_two_passes(monkeypatch):
     monkeypatch.setattr(_constants, 'HC_OVER_H', 1.0)
     steps = dict(T=3e3, nt=4, nt_out=2)
     model = _run_frozen(inner_passes=2, inner_relax=0.2, **steps)
-    with _Oracle(_frozen(**steps)) as o:
-        x = np.zeros(o.shape)
-        for _ in range(o.cfg.nt - 1):
-            for p in range(2):
-                final = p == 1
-                mapped = o.F(x, o.dt if final else 0.0)
-                x = x + 0.2 * (mapped - x)
+    o = _Oracle(_frozen(**steps))
+    x = np.zeros(o.shape)
+    for _ in range(o.cfg.nt - 1):
+        for p in range(2):
+            final = p == 1
+            mapped = o.F(x, o.dt if final else 0.0)
+            x = x + 0.2 * (mapped - x)
     assert x.max() > 1.0, "the parity fixture grew no ice"
     assert np.abs(x - model.H_out[-1]).max() <= 1e-9   # the plan's gate; bitwise next
     assert np.array_equal(x, model.H_out[-1]), "expected bitwise, same kernels"
@@ -351,19 +276,19 @@ def test_adaptive_preset_matches_the_transcribed_rule(monkeypatch):
     monkeypatch.setattr(_constants, 'HC_OVER_H', 1.0)
     steps = dict(T=6e3, nt=7, nt_out=2)
     model = _run_frozen(inner_damping='adaptive_capped', inner_passes=2, **steps)
-    with _Oracle(_frozen(**steps)) as o:
-        x, w, prev = np.zeros(o.shape), np.ones(o.shape), np.zeros(o.shape)
-        reversals = 0
-        for _ in range(o.cfg.nt - 1):
-            for p in range(2):
-                F = o.F(x, o.dt if p == 1 else 0.0)
-                d = F - x
-                rev = d * prev < 0.0
-                reversals += int(rev.sum())
-                w = np.clip(np.where(rev, 0.5 * w, 1.25 * w), 1.0 / 3.0, 1.0)
-                prev = d
-                x = x + w * d
-                x = np.where((F <= 0.0) & (x < 1.0), 0.0, x)
+    o = _Oracle(_frozen(**steps))
+    x, w, prev = np.zeros(o.shape), np.ones(o.shape), np.zeros(o.shape)
+    reversals = 0
+    for _ in range(o.cfg.nt - 1):
+        for p in range(2):
+            F = o.F(x, o.dt if p == 1 else 0.0)
+            d = F - x
+            rev = d * prev < 0.0
+            reversals += int(rev.sum())
+            w = np.clip(np.where(rev, 0.5 * w, 1.25 * w), 1.0 / 3.0, 1.0)
+            prev = d
+            x = x + w * d
+            x = np.where((F <= 0.0) & (x < 1.0), 0.0, x)
     assert x.max() > 1.0, "the fixture grew no ice"
     assert reversals > 0, "no cell reversed: the halving branch went untested"
     assert np.array_equal(x, model.H_out[-1])
@@ -530,8 +455,7 @@ def test_validation_rejects(kw):
         siim2d(dict(_SHEET, **kw))
 
 
-# No runaway on the harsh axis (dt = 300 kyr, eta = 5), both surf2erode
-# providers: the default damping (re-pointed from the removed routing_relax's
+# No runaway on the harsh axis (dt = 300 kyr, eta = 5): the default damping (re-pointed from the removed routing_relax's
 # gate) must not cut the bed far below, or inflate H far above, its undamped twin.
 _HNX, _HDX = 81, 250.0
 _HBASE = dict(U=1e-3, P=1, beta=.5e-2, Ko=1e-6, n=1, ce=1e-5, nu=2,
@@ -550,14 +474,13 @@ def _warm_harsh():
     return m.z_out[-1]
 
 
-@pytest.mark.parametrize("trunk_surface", [False, True])
-def test_default_damping_no_runaway(trunk_surface, _warm_harsh):
+def test_default_damping_no_runaway(_warm_harsh):
     z0 = _warm_harsh
 
     def run(**damping):
         m = siim2d(dict(_HBASE, sliding_law='coulomb', initial_topography=z0,
                         zELA=float(np.quantile(z0, 0.50)), mode='C', widening_rate=5,
-                        trunk_surface=trunk_surface, T=9e6, nt=31, nt_out=31, **damping))
+                        T=9e6, nt=31, nt_out=31, **damping))
         m.run()
         return m
 
@@ -797,13 +720,13 @@ def test_harness_recipe_parity_with_the_filter(monkeypatch):
     steps = dict(T=3e3, nt=4, nt_out=2)
     model = _run_frozen(inner_passes=2, inner_relax=0.2,
                         routing_filter_factor=2.0, **dict(_FILTERED, **steps))
-    with _Oracle(_frozen(routing_filter_factor=2.0,
-                         **dict(_FILTERED, **steps))) as o:
-        x = np.zeros(o.shape)
-        for _ in range(o.cfg.nt - 1):
-            for p in range(2):
-                mapped = o.F(x, o.dt if p == 1 else 0.0)
-                x = x + 0.2 * (mapped - x)
+    o = _Oracle(_frozen(routing_filter_factor=2.0,
+                        **dict(_FILTERED, **steps)))
+    x = np.zeros(o.shape)
+    for _ in range(o.cfg.nt - 1):
+        for p in range(2):
+            mapped = o.F(x, o.dt if p == 1 else 0.0)
+            x = x + 0.2 * (mapped - x)
     assert x.max() > 1.0, "the parity fixture grew no ice"
     assert o.filtered_cells > 0, "the filter never opened a window"
     assert np.abs(x - model.H_out[-1]).max() <= 1e-9   # the plan's gate
@@ -813,15 +736,14 @@ def test_harness_recipe_parity_with_the_filter(monkeypatch):
 def _spy_firewall(monkeypatch):
     """Spy every consumer of the routing surfaces and of the thickness in the
     in-house loop; returns the dict of per-call records (a device that does not
-    run records nothing). Shared by the filter and trunk-surface FIREWALL
-    pins."""
+    run records nothing). Shared by the filter and mode-D FIREWALL pins."""
     from siim._core import driver as drv
-    rec = {k: [] for k in ('surface', 'fab_in', 'fab_out', 'routed', 'accumulated',
+    rec = {k: [] for k in ('surface', 'routed', 'accumulated',
                            'acc_args', 'acc_Q', 'diffused', 'diffused_out',
                            'diff_erosion', 'transect_H', 'kernel_zb', 'kernel_H',
                            'closure_H', 'carve_H', 'flexure_H', 'staged_H',
-                           'staged_Q', 'diag', 'eroded_zb', 'carve_s', 'flexure_s', 'fab_s')}
-    real = dict(surface=drv.routing_surface, fab=drv._fabricate_trunk_surface,
+                           'staged_Q', 'diag', 'eroded_zb', 'carve_s', 'flexure_s')}
+    real = dict(surface=drv.routing_surface,
                 acc=drv.accumulate_glacial_flow, diffuse=drv._inhouse_diffuse,
                 sum=drv.sum_erosion, transect=drv.transect_flux,
                 carve=drv.carve_bed, flexure=drv.glacial_flexure_step,
@@ -832,12 +754,6 @@ def _spy_firewall(monkeypatch):
     def surface(*a, **kw):
         rec['surface'].append(real['surface'](*a, **kw))
         return rec['surface'][-1]
-
-    def fab(zs, *a, **kw):
-        rec['fab_in'].append(zs.copy())
-        rec['fab_s'].append(kw.get('s_conf'))
-        rec['fab_out'].append(real['fab'](zs, *a, **kw))
-        return rec['fab_out'][-1]
 
     def acc(zs, *a, **kw):
         rec['accumulated'].append(np.asarray(zs).copy())
@@ -900,7 +816,7 @@ def _spy_firewall(monkeypatch):
             mp.setattr(cfg, 'route', real_route['route'])
             return real['diag'](cfg, zb, H, *a, **kw)
 
-    for name, spy in (('routing_surface', surface), ('_fabricate_trunk_surface', fab),
+    for name, spy in (('routing_surface', surface),
                       ('accumulate_glacial_flow', acc), ('_inhouse_diffuse', diffuse),
                       ('sum_erosion', sum_erosion), ('transect_flux', transect),
                       ('carve_bed', carve), ('glacial_flexure_step', flexure),
@@ -938,7 +854,7 @@ def test_filter_reaches_the_router_alone(monkeypatch):
     # blend, not the closure (astra review item 1's coverage caveat).
     nt, n_pass = 4, 2
     m = _run(dict(_FILTERED, mode='C', flow_routing='single',
-                  trunk_surface=False, flexure=True, track_sediment=True),
+                  flexure=True, track_sediment=True),
              T=3e3, nt=nt, nt_out=nt, routing_filter_factor=2.0,
              inner_passes=n_pass, inner_relax=0.2)
     steps = nt - 1
@@ -962,6 +878,8 @@ def test_filter_reaches_the_router_alone(monkeypatch):
         # the post-uplift bed, to the hillslope diffusion
         # gate: the hillslope diffusion acts on the post-uplift bed since 0.11.0 (Eric, 2026-11-20), not on zb + hc*H
         assert np.array_equal(diffused[step], rec['kernel_zb'][last].reshape(diffused[step].shape))
+        assert np.array_equal(rec['diff_erosion'][step], diffused[step] - rec['diffused_out'][step])
+        assert np.array_equal(rec['staged_Q'][step], rec['acc_Q'][last])
         # the state this step ENTERS with (H = 0 on the first), to pass 0
         entering = np.zeros_like(m.H_out[0]) if step == 0 else m.H_out[step - 1]
         assert np.array_equal(kernel_H[n_pass * step].reshape(entering.shape),
@@ -974,67 +892,6 @@ def test_filter_reaches_the_router_alone(monkeypatch):
                               m.H_out[step])
         assert np.array_equal(flexure_H[step], m.H_out[step])
         assert np.array_equal(staged[step], m.H_out[step])
-
-
-# The trunk-surface FIREWALL fixture: the mode-C valley at 250 m (alpha_g*H/2 >
-# dx within a few steps, so the V's footprint is live), nonzero uplift, one
-# undamped pass a step, a materially active hillslope diffusion and flexure on.
-_TRUNK = dict(_VALLEY, nx=31, ny=31, Lx=7.5e3, Ly=7.5e3, flow_routing='single',
-              trunk_surface=True, inner_passes=1, inner_relax=1.0, D=1.0, nt_out=7)
-
-
-@pytest.mark.pin
-def test_trunk_surface_reaches_the_router_alone(monkeypatch):
-    """The FIREWALL pin for the fabricated trunk surface: the V constructs the
-    router input ALONE. The accumulator's mass-balance surface takes the dynamic
-    surface ``routing_surface(post_uplift, hc, H)`` built from the kernel's own
-    input, the hillslope diffusion and its erosion subtraction the post-uplift bed;
-    the transect and the kernel the raw iterate; the carve, the flexure load and
-    the staged outputs the committed state. Whole arrays, every step; the
-    fixture makes the V clause non-vacuous (asserted: a live footprint)."""
-    rec = _spy_firewall(monkeypatch)
-    m = _run(_TRUNK)
-    hc, shape, steps = m.hc_over_H, m.H_out[0].shape, _TRUNK['nt'] - 1
-    assert len(rec['routed']) == len(rec['fab_out']) == len(rec['surface']) == steps
-    live = [int((v != s).sum()) for v, s in zip(rec['fab_out'], rec['surface'])]
-    assert sum(live) > 0, live
-    for k in range(steps):
-        zs = rec['surface'][k]
-        # gate: routing_relax (H_eff != raw H) was removed 2026-11-04, so the
-        # dynamic surface is now the one rebuilt from the kernel's own (zb, H)
-        assert np.array_equal(zs, routing_surface(rec['kernel_zb'][k].reshape(shape), hc,
-                                                  rec['kernel_H'][k].reshape(shape)))
-        assert np.array_equal(rec['fab_in'][k], zs)
-        assert np.array_equal(rec['routed'][k], rec['fab_out'][k])
-        assert np.array_equal(rec['accumulated'][k], zs)
-        # gate: the hillslope diffusion acts on the post-uplift bed since 0.11.0 (Eric, 2026-11-20), not on zb + hc*H
-        zb_pu = rec['kernel_zb'][k].reshape(shape)
-        assert np.array_equal(rec['diffused'][k], zb_pu)
-        assert np.array_equal(rec['diff_erosion'][k], zb_pu - rec['diffused_out'][k])
-        entering = np.zeros(shape) if k == 0 else m.H_out[k - 1]
-        assert np.array_equal(rec['kernel_H'][k].reshape(shape), entering)
-        assert np.array_equal(rec['transect_H'][k].ravel(), rec['kernel_H'][k])
-        assert np.array_equal(rec['carve_H'][k].reshape(shape), m.H_out[k])
-        assert np.array_equal(rec['flexure_H'][k], m.H_out[k])
-        assert np.array_equal(rec['staged_H'][k], m.H_out[k])
-        assert np.array_equal(rec['staged_Q'][k], rec['acc_Q'][k])
-
-
-@pytest.mark.pin
-def test_trunk_surface_mass_balance_is_the_dynamic_one(monkeypatch):
-    """Where accumulating on the V would change the ice flux, the flux is the
-    dynamic surface's. P is raised so the precipitation cap on the ice source
-    (the 2D accumulator's only cap; there is no uncapped switch in 2D) is slack
-    on the footprint and the V's lowered surface would move the source."""
-    rec = _spy_firewall(monkeypatch)
-    _run(_TRUNK, P=50.0)
-    moved = 0
-    for k, (a, kw) in enumerate(rec['acc_args']):
-        dynamic = accumulate_glacial_flow(rec['surface'][k], *a, **kw)[0]
-        on_v = accumulate_glacial_flow(rec['fab_out'][k], *a, **kw)[0]
-        assert np.array_equal(rec['acc_Q'][k], dynamic)
-        moved += int((on_v != dynamic).sum())
-    assert moved > 0, "the V would not have moved the ice flux: vacuous"
 
 
 def test_filtered_sheet_smoke():
@@ -1071,12 +928,10 @@ def test_filter_validation_rejects(kw):
 @pytest.mark.parametrize('kw,match', [
     (dict(Ly=2e4, flow_routing='single'), 'square cells'),
     (dict(mode='A', flow_routing='single'), "mode 'B' or 'C'"),
-    (dict(mode='C', flow_routing='single', trunk_surface=True), 'trunk_surface'),
-], ids=['rectangular', 'mode-A', 'trunk-surface'])
+], ids=['rectangular', 'mode-A'])
 def test_filter_geometry_guards(kw, match):
     """f > 0 is refused where the filter has no defined semantics (no
-    independent dy), where there is no ice surface to filter, and alongside the
-    opposite-regime trunk surface. f = 0 is always fine."""
+    independent dy) and where there is no ice surface to filter. f = 0 is always fine."""
     with pytest.raises(ValueError, match=match):
         siim2d(dict(_SHEET, routing_filter_factor=2.0, **kw))
     siim2d(dict(_SHEET, routing_filter_factor=0.0, **kw))
@@ -1106,6 +961,48 @@ def test_filter_commutes_with_a_seam_shift(wrap):
         axis = wrap.index(False)
         got = filter_routing_surface(np.roll(zs, 1, axis), np.roll(H, 1, axis), dx, 2., *wrap)
         assert not np.array_equal(got, np.roll(base, 1, axis))
+
+
+def _triangular_axis(g, m, axis, wrap=False):
+    """``sum_k (m+1-|k-i|) g(k)``, k in ``[max(i-m, 0), min(i+m, n-1)]``, along
+    ``axis``: the 2m+1 weighted shifts, added term by term (O(m) whole-grid adds
+    per level, every term of one sign). Truncation at the domain edge is just
+    the clipped slice. On a looped axis (``wrap``) the shifts are periodic
+    rolls instead, in the same order, so a seam shift commutes with the sum
+    exactly; there the half-width is capped at ``(n-1)//2`` so no cell enters
+    the window twice. Prefix sums of g and of k*g close the same
+    weights in O(1) per cell, but differencing them cancels ~1e-7 m out of a
+    3 km surface on a 1000^2 grid — 100x the router's fill increment, enough to
+    flip receiver rows on a FLAT surface — so the straight sum is the one kept.
+    The reference the filter's per-cell kernel (``step._triangular_mean_at``) is
+    pinned to, bit for bit (test_filter_is_the_level_sums)."""
+    g = np.moveaxis(np.asarray(g, dtype=np.float64), axis, 0)
+    n, out = g.shape[0], np.zeros(g.shape)
+    if wrap:
+        m = min(m, (n - 1) // 2)
+        for d in range(-m, m + 1):
+            out += (m + 1 - abs(d)) * np.roll(g, -d, axis=0)   # sources (i + d) mod n
+        return np.moveaxis(out, 0, axis)
+    for d in range(-m, m + 1):
+        lo, hi = max(d, 0), min(n + d, n)          # sources k = i + d, clipped
+        if hi <= lo:                                # |d| >= n: no sources at all
+            continue
+        out[lo - d:hi - d] += (m + 1 - abs(d)) * g[lo:hi]
+    return np.moveaxis(out, 0, axis)
+
+
+def _triangular_level(field, H, H_field, m, wrap_y=False, wrap_x=False):
+    """Numerator and denominator grids of the thickness-weighted triangular mean
+    of ``field`` at integer half-width m: weights
+    ``(1 - |di|/(m+1))*(1 - |dj|/(m+1))*H[i+di, j+dj]``, with ``H_field`` the
+    precomputed ``H*field``. Separable, so the truncated 2-D sum factorises into
+    two 1-D passes (the common factor ``(m+1)^2`` cancels in the ratio). The
+    caller divides at the cells it needs; ``m = 0`` is the cell itself, so the
+    numerator is ``field`` and there is nothing to divide by."""
+    if m == 0:
+        return field, None
+    return (_triangular_axis(_triangular_axis(H_field, m, 0, wrap_y), m, 1, wrap_x),
+            _triangular_axis(_triangular_axis(H, m, 0, wrap_y), m, 1, wrap_x))
 
 
 @pytest.mark.parametrize('n', [5, 6])

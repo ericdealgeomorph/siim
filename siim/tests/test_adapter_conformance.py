@@ -24,14 +24,13 @@ pytestmark = pytest.mark.adapter
 
 from siim.siim2d import siim as siim2d
 
-# A plain mode-B config (no carve, no trunk surface — siim2d's mode-C standard
-# is pinned OFF so both arms describe the same physics), at the
+# A plain mode-B config (no carve), at the
 # adapter's one fresh pass (siim2d's B/C default iterates).
 _P = dict(
     U=1e-3, zELA=150, beta=1e-2, P=2, alpha_g=12, Ko=2e-6, n=1, ce=1e-4,
     nu=2, sliding_law='power', lambda_p=500, k=0.9,
     T=3e4, nt=31, nt_out=5, Lx=2e4, Ly=2e4, nx=31, ny=31, seed=7,
-    mode='B', trunk_surface=False, inner_passes=1, inner_relax=1.0,
+    mode='B', inner_passes=1, inner_relax=1.0,
     boundary_status=['fixed_value', 'fixed_value', 'looped', 'looped'],
     initial_max_elevation=800, progress_bar=False)
 
@@ -161,26 +160,16 @@ def _run_facade_mode_c(m, **model_kw):
 def test_facade_mode_C_is_native_mode_C():
     """glacial_model(mode='C') with no mode-C inputs == siim2d mode C at the
     adapter's one fresh pass (the in-house default driver), bit-for-bit at
-    every output frame: the facade resolves the mode-C standard (trunk surface
-    off since 2026-11-20, widening_rate 15) exactly as siim2d does there."""
-    from siim import constants
-
-    params = {k: v for k, v in _P.items()
-              if k not in ('mode', 'trunk_surface')}
-    m = siim2d(dict(params, mode='C'))
+    every output frame: the facade's defaults (widening_rate 15) are siim2d's."""
+    m = siim2d(dict(_P, mode='C'))
     m.run(driver='inhouse')
-    # gate: routing_relax (mode C's 0.5) was removed 2026-11-04
-    assert (m.carve_width, m.trunk_surface) == (True, constants.MODE_C_TRUNK_SURFACE)
+    assert m.carve_width   # gate: trunk_surface was removed (Eric, 2026-12-25)
 
     zb, H = _run_facade_mode_c(m)
     np.testing.assert_array_equal(zb, m.zb_out)
     np.testing.assert_array_equal(H, m.H_out)
     assert m.H_out.max() > 1.0, "config must glaciate for the gate to bite"
-    # The gate bites on the standard: the other composition (carve plus the
-    # trunk surface, the standard until 2026-11-20) diverges on this config.
-    # gate: the standard flipped to trunk-off (Eric, 2026-11-20), so the other arm is trunk-on
-    zb_old, _ = _run_facade_mode_c(m, trunk_surface=True)
-    assert not np.array_equal(zb_old, m.zb_out)
+    # gate: the trunk-surface composition this was told apart from is removed (Eric, 2026-12-25)
 
 
 @pytest.mark.pin
@@ -190,8 +179,7 @@ def test_facade_border_uplift_defaults_to_the_local_rate():
     local tectonic rate; None now takes the rate GlacialBlockUplift publishes, and
     the run is siim2d's bit-for-bit (audit #44). An explicit 0 still freezes them."""
     from siim.fastscape import glacial_model
-    params = {k: v for k, v in _P.items() if k not in ('mode', 'trunk_surface')}
-    m = siim2d(dict(params, mode='C'))
+    m = siim2d(dict(_P, mode='C'))
     m.run(driver='inhouse')
     unset = {'glacial_spl__border_bed_uplift': None}
     zb, H = _run_adapter(glacial_model(mode='C'), m, unset)

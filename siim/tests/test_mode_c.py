@@ -57,11 +57,7 @@ def _cfg(**ov):
         nu=2, sliding_law='power', lambda_p=500, k=0.9,
         T=1e5, nt=101, nt_out=25, Lx=2e4, Ly=2e4, nx=41, ny=41, seed=7,
         boundary_status=['fixed_value'] * 4, initial_max_elevation=800,
-        mode='B', progress_bar=False,
-        # Pin the mode-C standard flags off: these gates isolate the citizen /
-        # carve behaviour, so the carve-on and carve-off twins differ only in
-        # carve_width (Gate A is already carve-off; Gate B compares carve twins).
-        trunk_surface=False)
+        mode='B', progress_bar=False)
     base.update(ov)
     return base
 

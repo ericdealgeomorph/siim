@@ -3,8 +3,9 @@ guard that every nonlinear solver applies (audit #7)."""
 import numpy as np
 import pytest
 
-from siim._core.eroders import (_linear_erode_2d, _linear_erode_2d_dinf,
+from siim._core.eroders import (_erode_modeb_sfr, _linear_erode_2d_dinf,
                                 _nonlinear_erode_2d_dinf)
+from siim._core.solvers import LAW_EFFEXP
 from siim.siim1d import _linear_erode
 
 
@@ -14,7 +15,9 @@ def test_sfr_linear_eroder_leaves_a_cell_below_its_receiver():
     z = np.array([20.0, 10.0])
     zo = z.copy()
     one = np.ones(2)
-    _linear_erode_2d(z, zo, one, np.zeros(2), one, one, 0.5, 0.5,
+    _erode_modeb_sfr(LAW_EFFEXP, z, zo, one, np.zeros(2), np.zeros(2),
+                     1.0, 1.0, 0.0, 1.0, 1.0, 0.5, 0.5, 1.0, 8.0, 300.0,
+                     300.0, 1e5, 0.95, 9e3, 1.0, one,
                      np.array([0, 1]), np.array([0, 0]))
     assert z[1] == 10.0
 

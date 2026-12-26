@@ -1,6 +1,6 @@
 """``landscape`` / ``animate_landscape`` — the deluxe atlas-style cartographic
 render: supersampled + Gaussian-smoothed terrain, sub-grid across-channel-width
-ice (footprint fill — the display dual of the width carve), priority-flooded
+ice (footprint fill — the display dual of the width carve), the model's own
 lakes, hillshade, contours, and an optional cross-section + hypsometry panel.
 Frame + animate only (no viewer, by design). See
 ``docs/guides/outputs_and_io.md`` for the public plotting contract.
@@ -30,7 +30,7 @@ from ._render import (
     _clean_ice_mask, _smoothed_glacier_paths,
     _channel_closure, _trunk_ribbons, _thread_cells, _link_strips,
     _label_looped,
-    _priority_flood, _shade_rgb_soft, _shade_stretch,
+    _lake_fill, _shade_rgb_soft, _shade_stretch,
 )
 from ._style import COLORS, time_label
 from ._animation import MOVIE_DPI, frame_indices, movie_path, save_animation
@@ -551,10 +551,11 @@ class LandscapeMixin:
 
         ``field`` selects 'bedrock', 'bedrock+ice' (default),
         'bedrock+lakes' or 'bedrock+speed'. Bedrock is the stored true bed
-        ``zb_out``. Ice is a display reconstruction; lakes are priority-flooded
-        on the true bed and drawn only on ground the same preset draws free
-        of ice (no ice is drawn). These are separate recipes, not names of
-        stored quantities.
+        ``zb_out``. Ice is a display reconstruction; lakes are the closed
+        basins of the true bed, filled as the model's routing fills them
+        (through all 8 neighbours), and drawn only on ground the same preset
+        draws free of ice (no ice is drawn). These are separate recipes, not
+        names of stored quantities.
 
         'bedrock+speed' draws the same ice geometry as 'bedrock+ice' but
         colours it by ice SURFACE speed (m/yr), recomputed from the
@@ -1133,12 +1134,23 @@ class LandscapeMixin:
         lake_mask = None
         lake_filled = None
         if show_lake:
-            # Flood the TRUE (pre-smoothing) composite — the very surface the
-            # cross-section paints down to. Flooding z_smooth instead bridges
-            # bed slots narrower than the Gaussian and hands the section a
-            # water table it cannot meet (the phantom-ice split, 2026-07-16).
-            lake_filled = _priority_flood(z_composite, wrap_y=wrap_y,
-                                          wrap_x=wrap_x)
+            # Fill the TRUE native bed with the model's own fill, then upsample
+            # the lakes. Flooding a drawn surface makes lakes the model does
+            # not have: upsampling dams its diagonal outlets, and smoothing
+            # also bridges narrow bed slots and hands the section a water
+            # table it cannot meet (the phantom-ice split, 2026-07-16). The
+            # level is interpolated over the lake's own cells alone, so the
+            # water is flat, ends where the drawn (pre-smoothing) bed rises
+            # through it, and stays within a cell of the model's lake.
+            level_nat = _lake_fill(zb_in, bs)
+            lake_nat = level_nat - zb_in > lake_min_depth
+            lake_frac = map_coordinates(lake_nat.astype(float), [Y, X],
+                                        order=1, mode='nearest')
+            lake_filled = map_coordinates(np.where(lake_nat, level_nat, 0.0),
+                                          [Y, X], order=1, mode='nearest')
+            lake_filled = np.divide(lake_filled, lake_frac,
+                                    out=np.full_like(z_composite, -np.inf),
+                                    where=lake_frac > 1e-3)
             # ...and drawn on ice-free ground only: a flooded bed under the
             # ice is not a lake anyone sees.
             lake_mask = (((lake_filled - z_composite) > lake_min_depth)

@@ -59,12 +59,10 @@ from .processes import (
     GlacialSPLModeC,        # mode B + sub-grid carve, citizen semantics
     GlacialSurfaceToErode,
     GlacialHillslopeDiffusion,  # the same on the post-uplift bed (mode B/C)
-    HillslopeDiffusion,     # in-house ADI hillslope diffuser (numerics_backend='inhouse')
+    HillslopeDiffusion,     # in-house ADI hillslope diffuser
     InitialTopography,      # initial surface + tie-breaking noise (fixed edges kept clean)
     MfdFlowRouter,          # multiple-flow-direction router
     SedimentTracker,
-    TrunkSurfaceToErode,    # fabricated trunk-surface routing (opt-in; deprecated)
-    _MfdTrunkSurfaceToErode,  # its MFD-dip-default variant (routing='mfd')
 )
 from .forcing import PlateauSurface, WaveUplift
 
@@ -92,8 +90,8 @@ def _refuse_sheet_knobs(inner_passes, inner_relax, routing_filter_factor):
             _constants.ROUTING_FILTER_FACTOR:
         raise ValueError(
             "routing_filter_factor is STANDALONE-only (the filtered surface "
-            "feeds the router alone, and no xsimlab surf2erode provider builds "
-            "it: the adapter's router-only surface is the fabricated trunk V). "
+            "feeds the router alone, and the xsimlab process graph has no "
+            "router-only surface). "
             f"Got routing_filter_factor={routing_filter_factor!r}; "
             "use driver='inhouse'.")
 
@@ -109,7 +107,6 @@ __all__ = [
     "GlacialSPLModeB",
     "GlacialSPLModeC",
     "GlacialSurfaceToErode",
-    "TrunkSurfaceToErode",
     "SedimentTracker",
     "GlacialFlexure",
     "DinfFlowRouter",
@@ -129,9 +126,7 @@ __all__ = [
 
 
 def glacial_processes(*, mode='B', carve=None, routing='single',
-                      router_backend=None,
-                      flexure=False, sediment=False, trunk_surface=None,
-                      numerics_backend=_constants.NUMERICS_BACKEND,
+                      flexure=False, sediment=False,
                       inner_passes=_constants.INNER_PASSES,
                       inner_relax=_constants.INNER_RELAX,
                       routing_filter_factor=_constants.ROUTING_FILTER_FACTOR):
@@ -147,11 +142,8 @@ def glacial_processes(*, mode='B', carve=None, routing='single',
     this function; the default in-house driver consumes the same shared law
     records and numerical kernels without xsimlab.
 
-    Every flag defaults off; mode C (``mode='C'``, or ``mode='B'``
-    with ``carve=True``) resolves ``trunk_surface`` to the mode-C standard
-    (off since 0.11.0) exactly as :class:`siim.siim2d.siim` does
-    (:func:`siim.constants.mode_c_standard`), so ``glacial_model(mode='C')``
-    equals siim2d's default (undamped) mode C. Damped runs (an adaptive
+    Every flag defaults off; ``glacial_model(mode='C')`` equals siim2d's default
+    (undamped) mode C. Damped runs (an adaptive
     ``inner_damping``, as mode D defaults to, ``inner_relax < 1`` or
     ``inner_passes > 1``) need a commit this facade cannot run (one routing
     pass per model step).
@@ -174,23 +166,12 @@ def glacial_processes(*, mode='B', carve=None, routing='single',
         :class:`siim.siim2d.siim` defaults to Mode C, which enables carving;
         explicit Mode B leaves it off unless requested. ``mode='C'`` is the
         alias for turning it on.
-    trunk_surface : bool or None, optional
-        Fabricated trunk-surface routing (mode B/C) — swaps in
-        :class:`TrunkSurfaceToErode`, whose V builds the router graph alone
-        (FIREWALL: see ``siim._core.driver``), so flow converges onto the
-        centerline (the centerline's raw flux is then the full cross-section).
-        ``None`` (default) resolves to the mode-C standard: off in every mode
-        since 0.11.0 (deprecated; to be removed). An explicit ``True`` /
-        ``False`` wins. Ignored for
-        ``mode='A'``. The default of the dip input ``surf2erode__trunk_dip_k``
-        follows ``routing`` (see :func:`siim._core.router.resolve_trunk_dip_k`);
-        an explicit value wins.
     routing : {'single', 'multiple', 'infinite'}, optional
         D8 single-flow (``'single'``, default), multiple-flow-direction
         (``'multiple'``, code ``'mfd'``) or D-infinity (``'infinite'``, code
         ``'dinf'``); the codes are accepted as aliases. ``'mfd'`` raises
-        for ``mode='A'`` and runs in modes B and C, with the carve and the
-        trunk surface; the remaining guards (a transect
+        for ``mode='A'`` and runs in modes B and C, with the carve;
+        the remaining guards (a transect
         ``closure_flux``, ``dx == dy``) are enforced by the processes that own
         those inputs (:class:`GlacialSPLBase`, :class:`MfdFlowRouter`). Set the
         spreading exponent through ``flow__mfd_exponent``. The gamma
@@ -200,22 +181,8 @@ def glacial_processes(*, mode='B', carve=None, routing='single',
         ``'mfd'``) and OFF for ``'single'``, matching
         :data:`siim._core.router.SLOPE_NORMALISED_ROUTERS`. Pass ``False``
         explicitly for the pre-2026-09-05 unnormalised D-inf reduction.
-    router_backend : {'inhouse_d8'}, optional
-        Single-flow routing backend (``constants.ROUTER_DEFAULT``).
-        ``'inhouse_d8'`` — siim's numba :class:`D8FlowRouter` — is the only
-        accepted value since the 0.9.1 standalone flip (the fortran
-        ``SingleFlowRouter`` wiring was retired); the parameter is the
-        router-contract plug point for
-        future backends. Only affects ``routing='single'`` — the D-inf
-        directions + mask + basin ride the same in-house contract.
     flexure, sediment : bool, optional
         Opt in to glacial-isostatic flexure / sediment tracking.
-    numerics_backend : {'inhouse'}, optional
-        Flexure + hillslope-diffusion backend (``constants.NUMERICS_BACKEND``).
-        ``'inhouse'`` — :class:`HillslopeDiffusion` (siim's numba ADI) in the
-        stock ``LinearDiffusion`` slot and :class:`GlacialFlexure` on siim's
-        scipy.fft plate solve — is the only accepted value since the 0.9.1
-        standalone flip. Does not affect routing.
     inner_passes, inner_relax : int, float, optional
         Accepted only at their defaults (``constants.INNER_PASSES`` = 1,
         ``constants.INNER_RELAX`` = 1.0). The within-step damped iteration is
@@ -226,8 +193,7 @@ def glacial_processes(*, mode='B', carve=None, routing='single',
     routing_filter_factor : float, optional
         Accepted only at its default (``constants.ROUTING_FILTER_FACTOR`` = 0).
         The routing-surface spatial filter is STANDALONE-only: no process here
-        builds the filtered router surface (the adapter's ``router_surface``
-        seam carries the trunk V alone).
+        builds the filtered router surface.
 
     Returns
     -------
@@ -247,9 +213,6 @@ def glacial_processes(*, mode='B', carve=None, routing='single',
             raise ValueError("mode='C' is the mode-B + sub-grid-carve alias; "
                              "carve=False contradicts it (use mode='B').")
         mode, carve = 'B', True
-    if trunk_surface is None:
-        # The mode-C standard, resolved by siim2d's rule (explicit value wins).
-        trunk_surface = _constants.mode_c_standard(mode == 'B' and bool(carve))
     routing = _constants.normalize_flow_routing(routing, 'routing')
     # MFD coherence guards, single-sourced with siim2d and the processes: this
     # facade owns the mode (the direct-adapter bypass the review flagged).
@@ -260,16 +223,6 @@ def glacial_processes(*, mode='B', carve=None, routing='single',
     # here for a direct glacial_processes() call, and via siim2d's
     # _process_overrides for a configured run(driver='xsimlab').
     _refuse_sheet_knobs(inner_passes, inner_relax, routing_filter_factor)
-    if numerics_backend != 'inhouse':
-        raise ValueError("numerics_backend must be 'inhouse' (the retired "
-                         "'fortran' backend was removed at the 0.9.1 "
-                         f"standalone flip), got {numerics_backend!r}")
-    if router_backend is None:
-        router_backend = _constants.ROUTER_DEFAULT
-    if router_backend != 'inhouse_d8':
-        raise ValueError("router_backend must be 'inhouse_d8' (the retired "
-                         "'fortran' SFR was removed at the 0.9.1 standalone "
-                         f"flip), got {router_backend!r}")
 
     # Flow slot: all three routings are in-house producers on the router contract.
     flow_cls = {'dinf': DinfFlowRouter, 'mfd': MfdFlowRouter}.get(
@@ -295,13 +248,7 @@ def glacial_processes(*, mode='B', carve=None, routing='single',
         overrides['glacial_spl'] = GlacialSPLModeC if carve else GlacialSPLModeB
         # Hillslope diffusion acts on the post-uplift bed, not the ice surface.
         overrides['diffusion'] = GlacialHillslopeDiffusion
-        # Routing surface: the fabricated trunk surface (flow converges to the
-        # centerline; under MFD the variant with the MFD dip default) or the
-        # plain reconstructed ice surface zb + hc*H.
-        trunk_cls = (_MfdTrunkSurfaceToErode if routing == 'mfd'
-                     else TrunkSurfaceToErode)
-        overrides['surf2erode'] = (trunk_cls if trunk_surface
-                                   else GlacialSurfaceToErode)
+        overrides['surf2erode'] = GlacialSurfaceToErode
     if flexure:
         overrides['flexure'] = GlacialFlexure
     if sediment:
@@ -309,9 +256,8 @@ def glacial_processes(*, mode='B', carve=None, routing='single',
     return overrides
 
 
-def glacial_model(*, mode='B', carve=None, routing='single', router_backend=None,
-                  flexure=False, sediment=False, trunk_surface=None,
-                  numerics_backend=_constants.NUMERICS_BACKEND):
+def glacial_model(*, mode='B', carve=None, routing='single',
+                  flexure=False, sediment=False):
     """Return a ready-to-run xsimlab ``Model``: fastscape's ``basic_model`` with
     its ``'spl'``/``'drainage'`` slots replaced by siim's glacial processes.
 
@@ -334,7 +280,4 @@ def glacial_model(*, mode='B', carve=None, routing='single', router_backend=None
                 .drop_processes(['spl', 'drainage'])
                 .update_processes(glacial_processes(
                     mode=mode, carve=carve, routing=routing,
-                    router_backend=router_backend,
-                    flexure=flexure, sediment=sediment,
-                    trunk_surface=trunk_surface,
-                    numerics_backend=numerics_backend)))
+                    flexure=flexure, sediment=sediment)))

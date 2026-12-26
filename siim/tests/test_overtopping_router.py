@@ -59,13 +59,6 @@ def test_the_outlet_guard_takes_the_fixed_value_sides_alone(calls):
     assert border[:, 0].all() and not border[:, 1:].any()       # the closed sides take no guard
 
 
-def test_a_direct_run_loop_refuses_it_with_the_trunk_surface():
-    cfg = siim2d(dict(_RUN, mode='B', overtopping_router=True))._build_driver_config()
-    cfg.trunk_surface = True
-    with pytest.raises(ValueError, match='trunk_surface=False'):
-        _driver.run_loop(cfg)
-
-
 def test_a_direct_run_loop_refuses_it_with_the_filter():
     cfg = siim2d(dict(_RUN, mode='B', overtopping_router=True))._build_driver_config()
     cfg.routing_filter_factor = 2.0
@@ -150,7 +143,6 @@ def test_each_mode_runs_with_it(calls, mode):
     (dict(overtopping_router='yes'), 'True or False'),
     (dict(overtopping_sigma=5), 'overtopping_router=False'),
     (dict(overtopping_router=True, mode='A'), "mode 'B', 'C' or 'D'"),
-    (dict(overtopping_router=True, mode='B', trunk_surface=True), 'trunk_surface=False'),
     (dict(overtopping_router=True, mode='D'), 'routing_filter_factor=0 to use overtopping_router'),
     (dict(overtopping_router=True, mode='C', routing_filter_factor=2.0), 'requires overtopping_router=False'),
     (dict(overtopping_router=True, Ly=7e3), 'square cells'),

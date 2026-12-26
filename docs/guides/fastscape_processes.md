@@ -85,7 +85,6 @@ physics is the same. Both helpers take:
 | `routing` | `'single'` (default), `'multiple'`/`'mfd'`, `'infinite'`/`'dinf'` | flow routing ({doc}`advanced`); `'mfd'` is refused in mode A |
 | `flexure` | `False` (default), `True` | add glacial-isostatic flexure |
 | `sediment` | `False` (default), `True` | add sediment tracking |
-| `trunk_surface` | `None` (off), `True`, `False` | deprecated, as in the standalone model |
 
 The adapter routes once per step, so it cannot take the standalone model's
 step-to-step damping; `glacial_model(mode='C')` is the standalone mode C, which

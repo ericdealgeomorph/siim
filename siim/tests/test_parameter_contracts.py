@@ -164,3 +164,96 @@ def test_a_zT_given_alone_sets_zELA(model_cls):
     assert (m.zELA, m.zT) == (3000.0 - constants.P / constants.BETA, 3000.0)
     assert m.analytical.zELA == m.zELA
     assert _construct(model_cls).zELA == constants.ZELA      # neither given: the default
+
+
+@pytest.mark.parametrize('fluvial_only', [False, True])
+def test_a_driver_config_without_a_field_fails(fluvial_only):
+    """The 2D driver read these with a default, so a missing or misspelt one
+    ran on it in silence. Each now raises, naming the field."""
+    names = ['fluvial_only', 'initial_state', 'closure_flux', 'bbu_fn']
+    if not fluvial_only:
+        names += ['beta_abl', 'inner_damping', 'regime_switch', 'slope_normalise',
+                  'overtopping_router', 'routing_filter_factor']
+    for name in names:
+        m = _construct(siim2d, mode='B', zELA=1e5, fluvial_only=fluvial_only)
+        cfg = m._build_driver_config()
+        delattr(cfg, name)
+        m._build_driver_config = lambda cfg=cfg: cfg
+        with pytest.raises(AttributeError, match=name):
+            m.run()
+
+
+# siim1d checked a handful of inputs and siim2d more: the rest ran on nonsense or
+# failed inside the analytical reference (complex numbers, division by zero)
+_REFUSED = [('P', -1.0), ('P', np.r_[np.ones(20), -1.0]), ('ce', -1e-5), ('Ko', -1e-6),
+            ('Ac', 0.0), ('alpha_g', 0.0), ('alpha_g', -3.0), ('n', 0.0), ('n', -1.0),
+            ('m', -0.5), ('nu', -1.0), ('ell', 0.0), ('k', 0.0), ('U', np.nan),
+            ('zELA', np.nan), ('zT', np.nan), ('bl', np.nan), ('border_bed_uplift', np.nan),
+            ('beta', 0.0), ('tau_c', -1e5), ('lambda_c', 0.0), ('lambda_p', -5.0),
+            ('coulomb_clamp', 2.0), ('nt', 1), ('T', 0.0), ('T', -1e4), ('nt_out', 0)]
+_REFUSED_1D = [('L', 0.0), ('xo', 0.0), ('dx', -10.0), ('dx', 1e9), ('nx', 1), ('k_h', 0.0),
+               ('d', -1.0), ('sigma', 0.0), ('lam', 1.0), ('xi', 1.0), ('left_bc', 'reflect')]
+_REFUSED_2D = [('width_hack_k', -1.0), ('initial_max_elevation', np.nan),
+               ('noise_amplitude', np.inf), ('bl', {'left': np.nan})]
+_SMALL = {1: dict(nx=21, T=2e3, nt=21, nt_out=3, progress_bar=False),
+          2: dict(nx=6, ny=6, T=2e3, nt=21, nt_out=3, seed=1, progress_bar=False)}
+
+
+@pytest.mark.parametrize("dim, name, value",
+                         [(d, *case) for d in (1, 2) for case in _REFUSED]
+                         + [(1, *case) for case in _REFUSED_1D]
+                         + [(2, *case) for case in _REFUSED_2D])
+def test_both_constructors_refuse_the_same_bad_values(dim, name, value):
+    model = siim1d if dim == 1 else siim2d
+    with pytest.raises(ValueError, match=name):
+        model({**_SMALL[dim], name: value})
+
+
+@pytest.mark.parametrize("dim", [1, 2])
+@pytest.mark.parametrize("gap", [np.nan, np.inf, -9999.0, -3.4e38])
+def test_initial_topography_with_gaps_is_refused(dim, gap):
+    """Only the table path was checked: an array with one NaN ran to an all-NaN
+    landscape, and a -9999 nodata cell to a 9.5 km pit."""
+    model, shape = (siim1d, (21,)) if dim == 1 else (siim2d, (6, 6))
+    z = np.full(shape, 100.0)
+    z.flat[7] = gap
+    with pytest.raises(ValueError, match="initial_topography has 1 of"):
+        model({**_SMALL[dim], 'initial_topography': z})
+    z.flat[7] = -9000.0                                 # deep, but a depth
+    model({**_SMALL[dim], 'initial_topography': z})
+
+
+@pytest.mark.parametrize("dim", [1, 2])
+@pytest.mark.parametrize("change", [{'U': -1e-4}, {'ce': 0.0}, {'Ko': 0.0}, {'P': 0.0}])
+def test_a_valid_run_without_a_steady_state_has_no_reference(dim, change):
+    """These failed in the analytical constructor, so the run never started."""
+    model = siim1d if dim == 1 else siim2d
+    with pytest.warns(UserWarning, match="no analytical steady-state reference"):
+        m = model({**_SMALL[dim], 'zELA': 500.0, **change})
+    assert m.analytical is None
+    m.run()
+    assert np.isfinite(m.zb_out).all()
+    if dim == 1:
+        assert np.isnan(m.rms_vs_analytical()).all()
+        assert m.plot.analytical() is None and m.plot._analytical_phase_ss() is None
+        m.plot.profile()
+
+
+def test_unknown_sliding_law_error_lists_the_models_own_laws():
+    with pytest.raises(ValueError, match="'scale-coulomb'"):
+        siim1d({'sliding_law': 'coulom'})
+    with pytest.raises(ValueError) as err:
+        siim2d({'sliding_law': 'scale-coulomb', 'ce': 0.0})
+    assert err.match("'coulomb'\\), got")
+
+
+@pytest.mark.parametrize("method", ['landscape', 'profile', 'map', 'flux', 'animate_landscape',
+                                    'largest_basins', 'sediment_history', 'view_xsection'])
+def test_2d_plots_before_run_say_so(method):
+    m = siim2d(_SMALL[2])
+    with pytest.raises((AttributeError, RuntimeError), match=r"call run\(\) first"):
+        getattr(m.plot, method)()
+    with pytest.raises(AttributeError, match=r"call run\(\) first"):
+        m.extract_channel()
+    with pytest.raises(AttributeError, match="has no attribute 'zb_ouch'"):
+        m.zb_ouch

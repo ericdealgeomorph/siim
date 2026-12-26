@@ -56,7 +56,8 @@ class analytical_steady_state_solution:
 
         a = analytical_steady_state_solution({"zELA": 1000, "Ko": 1e-6, ...})
         a.surface, a.bed   # arrays on a.x  (None if no glacier-or-fluvial regime)
-        a.zo, a.Lt         # divide elevation, terminus position
+        a.zo, a.Lt         # divide elevation, terminus position (a drainage
+                           # distance: Lt - a.head from the divide node)
         a.analytical_z(xp), a.analytical_zb(xp), a.analytical_ice_thickness(xp)
         a.solutions        # all steady states found (incl. warm saddles)
     """
@@ -117,6 +118,11 @@ class analytical_steady_state_solution:
             # channel-floor datum of the reported bed, zb = z - hc_over_H*H
             # (None: constants.HC_OVER_H); the solve itself is in (z, H)
             "hc_over_H": None,
+            # where the grid's divide node sits on the drainage distance: False
+            # = at 0, the outlet at L, x < xo read as the channel head (the
+            # paper's, and a 2D channel's Hack fit); True = at xo, the outlet
+            # at L + xo (siim1d, whose drainage distance is x + xo)
+            "divide_at_xo": False,
             "left_bc": "base_level",
             "right_bc": "reflecting",
         }
@@ -153,6 +159,7 @@ class analytical_steady_state_solution:
         # grid
         self.L = params.L
         self.xo = params.xo
+        self.head = self.xo if params.divide_at_xo else 0.0   # drainage distance of the divide node
         if params.dx is not None:
             self.nx = int(self.L / params.dx) + 1
         else:
@@ -311,9 +318,10 @@ class analytical_steady_state_solution:
         when no SS exists (flag == -1) or grid not yet defined."""
         self.ks = (self.U / self.K) ** (1 / self.n)
         if (self.left_bc == "base_level") & (self.right_bc == "base_level"):
-            self.Ld = self.L / 2
+            half = self.L / 2
         else:
-            self.Ld = self.L
+            half = self.L
+        self.Ld = half + self.head          # drainage distance of the outlet
 
         self._solve_steady_state()
         self._set_glacier_flag()
@@ -328,9 +336,9 @@ class analytical_steady_state_solution:
 
         # set xp based on boundary conditions
         if (self.left_bc == "base_level") & (self.right_bc == "reflecting"):
-            self.xp = self.x / self.Ld
+            self.xp = (self.x + self.head) / self.Ld
         elif (self.left_bc == "reflecting") & (self.right_bc == "base_level"):
-            self.xp = (self.Ld - self.x) / self.Ld
+            self.xp = (self.Ld - self.x) / self.Ld      # Ld - x = (L - x) + head
         elif (self.left_bc == "base_level") & (self.right_bc == "base_level"):
             # Two-sided: solved on the upstream half [0, Ld] and mirrored. For
             # odd nx a node sits on the divide and x[nx//2:]/Ld runs the
@@ -340,9 +348,9 @@ class analytical_steady_state_solution:
             # coordinate from distance-to-divide directly instead so the mirror
             # is exact for any nx (audit B3).
             if self.nx % 2 == 1:
-                self.xp = self.x[self.nx // 2:] / self.Ld
+                self.xp = (self.x[self.nx // 2:] + self.head) / self.Ld
             else:
-                self.xp = np.abs(self.x[:self.nx // 2] - self.L / 2.0) / self.Ld
+                self.xp = (np.abs(self.x[:self.nx // 2] - self.L / 2.0) + self.head) / self.Ld
 
         if self.glacier_flag == 1:
             # Pure fluvial — no glacier
@@ -400,14 +408,14 @@ class analytical_steady_state_solution:
         else:
             xd, zs, zb = self.x[::-1], surface[::-1], bed[::-1]
         has_glacier = self.glacier_flag in (2, 3, 4, 5)
-        # Lt and xo are measured from the divide, over the Ld it drains to
+        # Lt, xo and Ld are drainage distances; the axis starts at the divide node
         ice_end = (self.Lt if (has_glacier and np.isfinite(self.Lt)
-                               and self.Lt <= self.Ld) else self.Ld)
-        ice_x_range = (self.xo, ice_end) if has_glacier else None
+                               and self.Lt <= self.Ld) else self.Ld) - self.head
+        ice_x_range = (self.xo - self.head, ice_end) if has_glacier else None
         two_sided = self.left_bc == 'base_level' and self.right_bc == 'base_level'
         if two_sided and has_glacier:
-            # xd runs from the left base level; the divide sits at Ld = L/2
-            ice_x_range = (self.Ld - ice_end, self.Ld + ice_end)
+            # xd runs from the left base level; the divide sits at L/2
+            ice_x_range = (self.L / 2 - ice_end, self.L / 2 + ice_end)
         draw_profile(ax, xd, zs, zb,
                      ice_x_range=ice_x_range,
                      topo_color=topo_color, ice_color=ice_color,
@@ -761,12 +769,12 @@ class analytical_steady_state_solution:
 
         Dispatches on ``self.sliding_law``:
 
-        - ``coulomb``: gamma = phi with the coulomb NH
-        - ``eff-exp`` / ``power``: gamma = (2/3)(1/3 + phi) with the
-          eff-exp NH
-
-        The Lt-exponent is gamma*(1+d)/(1+phi) for both. Pre-factors (cs,
-        Lt, Go, lam, r) carry the law-specific phi via the per-law dispatch.
+        - ``eff-exp`` / ``power``: the form above, gamma = (2/3)(1/3 + phi)
+          and Lt-exponent gamma*(1+d)/(1+phi). Pre-factors (cs, Lt, Go, lam)
+          carry the law-specific phi via the per-law dispatch.
+        - ``coulomb``: the sliding closure on the reference's own Q and S at
+          each x (the power-law form holds only at phi = 1/2, i.e. ``xi = 0``,
+          where S/Q goes as S^3 and the two are the same).
 
         Returns
         -------
@@ -789,23 +797,27 @@ class analytical_steady_state_solution:
         spatial = np.where(v <= 1.0, (1.0 - v ** self.k) * v ** self.d, 0.0)
 
         if self.sliding_law == 'coulomb':
-            # Coulomb closure: gamma = phi,
-            # H = pref * Lt^(gamma(1+d)/(1+phi)) * spatial^gamma, with
-            # pref = ((cs/lambda_tau)^3 + cg*lambda_c*lambda_tau^2/(kh*beta*lam*Go))^(-1/3),
-            # lambda_tau = tau_c/(rho_g g).
-            gamma = phi
+            # H^-3 = (S/lambda_tau)^3 + cg*lambda_c*lambda_tau^2*S/Q, with
+            # lambda_tau = tau_c/(rho_g g), on the reference's own flux
+            # Q = kh*beta*(zo - zELA)*(1 - v^k)*x^d and slope U = Co*Q^mu*S^nu.
             lambda_tau = self.tau_c / (self.rho_g * self.g)
-            denom = ((self.cs / lambda_tau) ** 3
-                     + self.cg * self.lambda_c * lambda_tau ** 2
-                       / (self.k_h * self.beta * self.lam * self.Go))
-            pref = denom ** (-1.0 / 3.0)
-        else:
-            # eff-exp / power closure: gamma = (2/3)(1/3 + phi),
-            # H = pref * Lt^(gamma(1+d)/(1+phi)) * spatial^gamma, with
-            # pref = (kh*beta*lam*Go / (cg*lambda_p^(3/2)*cs^2))^(2/9).
-            gamma = (2.0 / 3.0) * (1.0 / 3.0 + phi)
-            pref = (self.k_h * self.beta * self.lam * self.Go
-                  / (self.cg * self.lambda_p ** 1.5 * self.cs ** 2)) ** (2.0 / 9.0)
+            Q = np.asarray(self.k_h * self.beta * self.lam * self.Go * self.cs
+                           * Lt ** (self.r + self.d) * spatial)
+            H = np.zeros_like(Q)
+            icy = Q > 0.0
+            Q = Q[icy]
+            S = (self.U / (self.Co * Q ** self.mu)) ** (1.0 / self.nu)
+            H[icy] = ((S / lambda_tau) ** 3
+                      + self.cg * self.lambda_c * lambda_tau ** 2 * S / Q
+                      ) ** (-1.0 / 3.0)
+            return H if H.ndim else float(H)
+
+        # eff-exp / power closure: gamma = (2/3)(1/3 + phi),
+        # H = pref * Lt^(gamma(1+d)/(1+phi)) * spatial^gamma, with
+        # pref = (kh*beta*lam*Go / (cg*lambda_p^(3/2)*cs^2))^(2/9).
+        gamma = (2.0 / 3.0) * (1.0 / 3.0 + phi)
+        pref = (self.k_h * self.beta * self.lam * self.Go
+                / (self.cg * self.lambda_p ** 1.5 * self.cs ** 2)) ** (2.0 / 9.0)
 
         # = zELA * NH * spatial^gamma with NH's 1/zELA cancelled, so zELA = 0
         # (an ELA at base level, physical) no longer raises (audit #57)
@@ -885,6 +897,25 @@ class analytical_steady_state_solution:
         x_grid_from_divide = self._mirror_if_two_sided(self.xp * self.Ld)
         Qtot = self.P * self.k_h * x_grid_from_divide ** self.d
         return Qtot - Qg
+
+
+def steady_state_reference(params):
+    """A model's analytical reference: the profile of ``params``, or None with a
+    warning where a valid run has no steady state to compare with (nothing
+    erodes, no precipitation, net subsidence, or the solver finds none)."""
+    zero = [name for name in ('ce', 'Ko', 'P') if params.get(name) == 0]
+    if zero:
+        why = f"{zero[0]} = 0"
+    elif params['U'] < 0:
+        why = f"the mean uplift is negative ({params['U']:g} m/yr)"
+    else:
+        try:
+            return analytical_steady_state_solution(params)
+        except (ArithmeticError, ValueError) as err:
+            why = str(err)
+    warnings.warn(f"no analytical steady-state reference for this run: {why}. "
+                  "The run itself is unaffected.", UserWarning, stacklevel=3)
+    return None
 
 
 # Canonical name; the lowercase historical name above remains a permanent

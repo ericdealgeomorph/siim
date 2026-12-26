@@ -3,7 +3,130 @@
 Short release notes. Public behavior and configuration are documented in the
 guides and API reference under `docs/`.
 
-## 0.12.0 — December 2026 (current)
+## 0.13.0 — December 2026 (current)
+
+### Behavioural changes
+
+- **Bad inputs are refused with a plain error, in 1D as in 2D.** Both models now
+  check one table of ranges. NaN climate or base level, a negative `P`, `ce`,
+  `Ko` or `m`, `n`, `Ac`, `alpha_g` or `k` at zero or below, and in 1D also a run
+  that does not go forward (`T <= to`, `nt = 1`), `nu`, `ell`, `tau_c`,
+  `lambda_c`, `lambda_p` or `coulomb_clamp` out of range and `lam >= 1`, either
+  ran to a wrong landscape in silence or failed on an unrelated error. Nothing
+  that ran correctly is refused.
+- **An initial topography with gaps is refused**, whether an array or a table:
+  NaN, infinity, or a raster's nodata value (-9999, -32768, anything 100 km or
+  more off). An array with one NaN used to run to an all-NaN landscape.
+- **A run with no steady state no longer fails to start.** Net subsidence, and in
+  1D `ce = 0` or `Ko = 0`, stopped the constructor in the analytical reference.
+  `m.analytical` is now `None`, with a warning, and the run goes on; code that
+  reads `m.analytical` should allow for `None`, as it already had to in 2D.
+- **2D outputs and plots asked for before `run()`** say to call `run()` first.
+- **1D runs with base level at both ends get lower divides.** Each flank had
+  about half the head length `xo` that a one-sided run has, so the two-sided divide
+  stood too high at any resolution. Each flank now drains `xo + dx/2` at its head
+  node. At `L` = 50 km, the ice-free divide goes from 4926 to 4412 m (one-sided, 25
+  km: 4551 m at `dx` = 100 m, both tending to about 4400 m), and glaciated mode A
+  divides drop by 40 to 130 m. One-sided runs, the default, are unchanged.
+- **Hillslope diffusion now acts in full on closed (`'core'`) edges, the same on
+  all four sides.** A closed left or right edge never smoothed, and a closed top or
+  bottom edge smoothed along itself at half strength, both copied from
+  fastscapelib-fortran; a closed grid now also conserves its mass. Runs with a
+  closed edge and `D > 0` change: over 24 kyr at the default `D` by millimetres
+  (bed rms) for a side edge and under a millimetre for a top or bottom one, though
+  a glaciated run that switches between states can end in a different one. Fixed and
+  looped edges are unchanged.
+- **The flexure plate is centred on the domain at every grid size.** For some
+  `nx` or `ny` (such as 21, 52, 101 or 202, not 51 or 201) the plate was held one
+  cell further out on one side, so mirroring a load did not mirror the deflection
+  (by 2.9 % at 33 nodes, 0.9 % at 101). Runs with `flexure=True` on those sizes
+  change: typically by millimetres where the outlets are open, and
+  more in glaciated runs with a closed edge.
+- **A falling `bl` now lowers ice-free outlets in modes B, C and D.** It did nothing
+  there: a rise in base level reached the rivers, a fall did not. An
+  ice-free outlet standing at or below the old water line now drops with it and
+  sends a knickpoint upstream at the stream-power celerity, as in 1D mode A.
+  Outlets above the old water line (a DEM edge) or under ice stay
+  where they are, and an outlet that was under ice during the fall stays high
+  after the ice leaves. Only runs in which `bl` falls change, in 1D and 2D: the
+  outlets by up to the whole fall, the bed by 10 to 35 m rms in 24 kyr tests with
+  a 120 m fall. The drop is counted in the outlet cells' `denudation` and in the
+  sediment that leaves there. `restart_state()` carries the last base level, so a
+  restart during a fall is exact; older states still load, with a warning if `bl`
+  falls in the new run. Steps at `bl = -inf` (no water) move no outlet, and the
+  next finite `bl` is compared with the last finite one; in 1D mode A they used
+  to run to NaN.
+- **A 1D `initial_topography` table (CSV or DataFrame) is placed by its `x`
+  column.** It used to load mirrored: the elevation at `x` landed at `L - x`, so a
+  valley rising to a divide at `x = 0` started as a wall at the outlet. **If you
+  reversed your table, or swapped the boundaries, to get around this, stop doing
+  so.** NumPy arrays are unchanged: they run along `m.x`, from `L` down to 0.
+
+### Added
+
+- **`ds_out`, and any netCDF file written from it, describes itself**: units, a
+  long name and the matching `*_out` attribute on every variable, and the mode,
+  the siim version and the parameters on the dataset, at the values the run used, so
+  they rebuild the model (the same landscape too, if `seed` was set). A start
+  `state` and arrays over 10 000 values are not stored. The outputs guide has the
+  table of names.
+
+### Removed (breaking)
+
+- **Removed 2D options now stop a loaded run from running again.** Passing a
+  removed option raises, and says what to use instead. A saved run made with one
+  switched on still loads its outputs, with a warning, but `run()` on it raises:
+  this version would compute a different model. `routing_relax` runs, which used
+  to re-run on the new defaults after the warning, now do the same.
+- **`router_backend` and `numerics_backend` (siim2d, `glacial_processes`,
+  `glacial_model`)**, which each took one value. Drop them; no result changes.
+  The `flexure__numerics_backend` input of the xsimlab flexure process goes too.
+- **`trunk_surface` and `trunk_dip_k`**, off in every mode since 0.11.0, with
+  `siim.fastscape.TrunkSurfaceToErode`: every mode routes on the ice surface.
+  Default runs are unchanged. A mode C run saved before 0.11.0 had the option on
+  unless it said otherwise, so it loads as one made with it.
+- **`toe_slope_correction_2d`**, experimental and off by default. The 1D
+  `toe_slope_correction` is unchanged, on by default.
+- **`footprint_from_H` and `footprint_width_factor`**, experimental and off by
+  default. The below-ELA ablation footprint is the Hack width; to scale it,
+  scale `width_hack_k`, which `footprint_width_factor` multiplied.
+
+### Bug fixes
+
+- **1D `'scale-coulomb'`: the terminus correction uses the right exponent.** The
+  steady toe sits at the yield stress for `xi` below 2/3, so its surface
+  steepens as `S ~ Q^-max((1 - xi)/2, 1/3)`; 0.12.0 used `4/3 - 2 xi`, which
+  holds only from `xi` 2/3 up and is kept there. That switched the
+  correction off for `xi` at most 1/6, with a warning, overcorrected from there to
+  `xi` 1/2 (at 1/4 the steady ice volume came out 13 % too large at `dx` 100 m),
+  and corrected too little from 1/2 to 2/3.
+  `'scale-coulomb'` runs with `xi` below 2/3 change, by about 1 % at `xi` 5/9
+  and `dx` 100 m; the other laws are unchanged. The warning is gone.
+- **Lakes on maps are the model's lakes (figures only).**
+  `landscape(field='bedrock+lakes')` flooded the upsampled bed through 4
+  neighbours, while the model drains through 8 on its own grid, so it drew lakes
+  wherever a basin drains across a diagonal: on an ice-free 41 x 41 run, 382
+  cells against the model's 46. It now uses the model's own fill on the native
+  grid; 'core' sides hold water, as in the model. No model output changes.
+- **The analytical ice thickness of the coulomb law is right for `xi` above 0
+  (reference only).** It used a closed form that holds at `xi = 0` alone, so the
+  reference's ice peaked at 397, 170 and 15 m at `xi` 0.1, 0.25 and 5/9 where its
+  own flux and slope give 499, 446 and 359 m. The dashed bed, the ice volume read
+  off the reference and `rms_vs_analytical` change for `'coulomb'` and
+  `'scale-coulomb'` with `xi` > 0 (or an explicit `mu`). The reference surface, `xi = 0` and every model output
+  are unchanged.
+- **The 1D model's analytical reference uses the model's geometry (reference
+  only).** The model drains `x + xo` at a distance `x` from the divide, with the
+  outlet at `L + xo`; `m.analytical` used the larger of `x` and `xo` with the
+  outlet at `L`. An ice-free steady state now converges on it: the rms
+  difference is 12, 6 and 3 m at `dx` 100, 50 and 25 m, where it was 52, 56 and
+  58 m. The dashed line and `rms_vs_analytical` move a little in every 1D run,
+  and `m.analytical.Lt` is now a drainage distance (`Lt - xo` from the divide).
+  A `SteadyStateProfile` built directly, and the 2D reference fitted to a
+  channel, keep their geometry; `divide_at_xo=True` gives a `SteadyStateProfile`
+  the 1D model's.
+
+## 0.12.0 — December 2026
 
 ### Behavioural changes
 

@@ -18,7 +18,7 @@ _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from siim.plotting._render import (_shade_rgb_soft, _priority_flood,
+from siim.plotting._render import (_shade_rgb_soft, _lake_fill,
                                    _trace_paths_arrays)
 from siim.siim1d import siim as siim1d
 
@@ -119,15 +119,15 @@ def test_m32_priority_flood_seam_aware():
     z[2, 0] = 1.0
     z[2, -1] = 1.0                            # a depression straddling the x-seam
 
-    f_no = _priority_flood(z, wrap_y=False, wrap_x=False)
+    # gate: the display's own flood is gone, and with it its default wrap
+    # arguments (the last assertion); the model's fill meets the same three.
+    fixed = ['fixed_value'] * 4
+    f_no = _lake_fill(z, fixed)
     assert f_no[2, 0] == 1.0                  # seam column is a boundary outlet -> drains
 
-    f_wrap = _priority_flood(z, wrap_y=False, wrap_x=True)
+    f_wrap = _lake_fill(z, ['looped', 'looped'] + fixed[2:])
     assert f_wrap[2, 0] > 1.0                 # stays one interior lake across the seam
     assert f_wrap[2, -1] > 1.0
-
-    # the default call is unchanged (bit-for-bit with the old fixed-boundary flood)
-    np.testing.assert_array_equal(_priority_flood(z), f_no)
 
 
 # --- m33: cyclic receivers don't hang the path tracer -----------------------

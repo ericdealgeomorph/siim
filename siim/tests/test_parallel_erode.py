@@ -5,15 +5,15 @@ Under the toggle the single-flow kernel runs the joint walk and the eroder on
 independent subtrees (``siim._core.routing._subtrees_sfr``,
 :mod:`siim._core.eroders` ``_erode_modeb_sfr_subtrees``); the D-inf/MFD kernel
 runs the eroder on topological levels (every node's receivers live in
-strictly lower levels; ``_erode_modeb_*_levels``), a level smaller than its
+strictly lower levels; ``_erode_modeb_eff_levels``), a level smaller than its
 ``constants.PARALLEL_ERODE_LEVEL_MIN`` cutoff serially. Writes are
 disjoint and the per-node arithmetic replicates the serial walk and eroders
 expression-for-expression, so the toggle must be BIT-FOR-BIT with the serial
 walk at any thread count and any cutoff. That exact equality is the whole
 contract — pin it over a multi-step glaciating run for every schedule (single
 flow; D-inf through the effective-receiver eroder, the ``slope_normalise``
-default; D-inf through the per-receiver eroder, ``slope_normalise=False``;
-MFD), every law (power, Coulomb, eff-exp at nu = 2, and its n = nu = 1 linear
+default; D-inf through the per-receiver eroder, ``slope_normalise=False``,
+which the toggle leaves serial; MFD), every law (power, Coulomb, eff-exp at nu = 2, and its n = nu = 1 linear
 branch), with the shipped cutoffs and with every cutoff at 0: no level of the
 41 x 41 grid reaches the shipped ones, so only that arm runs every level
 under ``prange``.
@@ -61,7 +61,7 @@ def test_parallel_erode_bit_for_bit(routing, law, cutoffs, monkeypatch):
         for name in _CUTOFFS:
             monkeypatch.setattr(constants, name, 0)
     cfg = _cfg(flow_routing=routing)
-    if routing == 'dinf-raw':   # _erode_modeb_dinf_levels (the eff eroder otherwise; audit #9)
+    if routing == 'dinf-raw':   # the per-receiver eroder: serial in both arms
         cfg.update(flow_routing='dinf', slope_normalise=False)
     if law == 'eff-exp':        # the eff-exp nonlinear branch, nu = 2 (audit #9)
         cfg.update(sliding_law='eff-exp')

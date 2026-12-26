@@ -42,7 +42,6 @@ _D = dict(_PHYSICS, T=1e4, nt=11, nt_out=11, Lx=1e4, Ly=1e4, nx=41, ny=41,
 _D_ROWS = ('glacial_spl__hc_cell', 'glacial_spl__channel')   # the rows only mode D stores
 _D_KNOBS = dict(inner_damping=_constants.MODE_D_INNER_DAMPING, inner_passes=_constants.INNER_PASSES,
                 flow_routing='mfd', width_hack_k=_constants.WIDTH_HACK_K, parallel_erode=False,
-                trunk_surface=_constants.MODE_D_TRUNK_SURFACE,
                 # gate: mode D's own widening-rate default (Eric, 2026-12-01: D 1, C 15), spelled out as its other knobs
                 widening_rate=_constants.MODE_D_WIDENING_RATE)
 
@@ -330,38 +329,33 @@ def _force_s(monkeypatch, value):
 
 
 @pytest.mark.pin
-@pytest.mark.parametrize('trunk', [_constants.MODE_D_TRUNK_SURFACE, True], ids=['default', 'trunk-on'])
-def test_valley_limit_is_mode_c(monkeypatch, trunk):
+def test_valley_limit_is_mode_c(monkeypatch):
     """s forced to 1 everywhere: mode D is mode C with D's knobs spelled out,
-    bit-for-bit, at mode D's trunk default and with the V on. At s = 1 the
-    filter's thickness H*(1 - s) is zero, so the mode-C arm runs unfiltered,
-    and the V is blended per source by 1.0."""
-    knobs = dict(_D_KNOBS, trunk_surface=trunk)
+    bit-for-bit. At s = 1 the filter's thickness H*(1 - s) is zero, so the
+    mode-C arm runs unfiltered."""
     real = _force_s(monkeypatch, 1.0)
-    on = _run(_D, trunk_surface=trunk)
+    on = _run(_D)
     # gate: the vacuity check reads the 2026-11-13 class (the dead-band sheet mask retired with the rim metric)
     assert any((icy & ~chan).any() for chan, icy in real), "vacuous: the reading read no sheet"
     assert (on.hc_cell_out == HC).all()
-    off = _run(_D, mode='C', routing_filter_factor=0.0, **knobs)
+    # gate: the trunk-on arm went with trunk_surface (Eric, 2026-12-25)
+    off = _run(_D, mode='C', routing_filter_factor=0.0, **_D_KNOBS)
     _assert_same_dataset(on, off, extra=_D_ROWS)
-    if trunk:
-        no_v = _run(_D, mode='C', routing_filter_factor=0.0, **dict(knobs, trunk_surface=False))
-        assert not np.array_equal(on.H_out, no_v.H_out), "the V was inert: vacuous"
 
 
 @pytest.mark.pin
 def test_sheet_limit_exact_arm(monkeypatch):
     """s forced to 0: hc = 1 and the Hack width 0 in both arms (so the first
     step, which runs the valley devices from s = 1 on H = 0, is the same), mode
-    D equals mode B with the filter and no V or carve, bit-for-bit: the carve,
-    the V and the footprint are inert at s = 0 and the filter sees all of H."""
+    D equals mode B with the filter and no carve, bit-for-bit: the carve
+    and the footprint are inert at s = 0 and the filter sees all of H."""
     monkeypatch.setattr(_constants, 'HC_OVER_H', 1.0)
     real = _force_s(monkeypatch, 0.0)
     knobs = dict(_D_KNOBS, width_hack_k=0.0)
     on = _run(_D, **knobs)
     # gate: the vacuity check reads the 2026-11-13 class (the dead-band sheet mask retired with the rim metric)
     assert any(chan.any() for chan, _ in real), "vacuous: all sheet anyway"
-    off = _run(_D, mode='B', routing_filter_factor=2.0, **knobs)   # knobs carry trunk_surface=False
+    off = _run(_D, mode='B', routing_filter_factor=2.0, **knobs)
     _assert_same_dataset(on, off, extra=_D_ROWS)
     assert on.H_out[-1].max() > 100.0
 
@@ -426,7 +420,7 @@ def test_wiring_equals_the_harness(monkeypatch):
 @pytest.mark.pin
 def test_devices_take_the_relaxed_s(monkeypatch):
     """Recipe step 8: the carve and the flexure load take this step's s (after
-    the swap and the border rule), the footprint and the trunk V the previous
+    the swap and the border rule), the footprint the previous
     step's, through the FIREWALL spies (the reading's own pass is not a
     device); the smoothed s goes to the datum alone (pinned by
     test_valley_sheet_devices.py::test_datum_reaches_the_kernel_and_the_router)."""
@@ -441,15 +435,15 @@ def test_devices_take_the_relaxed_s(monkeypatch):
         return out
     monkeypatch.setattr(drv, 'border_inherits', bi)
     monkeypatch.setattr(drv, 'smooth_icy', lambda *a: smooth.append(real_sm(*a)) or smooth[-1])
-    d = _run(_D, trunk_surface=True, flexure=True)
+    d = _run(_D, flexure=True)
     steps = d.H_out.shape[0] - 1
-    assert len(s) == len(rec['carve_s']) == len(rec['flexure_s']) == len(rec['fab_s']) == steps
+    # gate: the trunk V, the fourth device, was removed (Eric, 2026-12-25)
+    assert len(s) == len(rec['carve_s']) == len(rec['flexure_s']) == steps
     for k in range(steps):
         lagged = np.ones_like(s[k]) if k == 0 else s[k - 1]
         np.testing.assert_array_equal(rec['carve_s'][k], s[k])
         np.testing.assert_array_equal(rec['flexure_s'][k], s[k])
         np.testing.assert_array_equal(rec['acc_args'][k][1]['s_conf'], lagged)
-        np.testing.assert_array_equal(rec['fab_s'][k], lagged)
     assert any((a != b).any() for a, b in zip(s, smooth)), "vacuous: the smoothing changed nothing"
     assert any(((x > 0) & (x < 1)).any() for x in s), "vacuous: s never blended"
 
@@ -531,9 +525,9 @@ def test_mode_d_defaults_resolve():
     assert m.inner_damping == C.MODE_D_INNER_DAMPING
     # gate: mode D's Hack k follows WIDTH_HACK_K since 2026-11-19 (one coefficient for every mode)
     assert (m.inner_relax, m.width_hack_k, m.routing_filter_factor, m.flow_routing,
-            m.trunk_surface, m.parallel_erode) == (
+            m.parallel_erode) == (
         C.INNER_DAMPING_FLOORS[C.MODE_D_INNER_DAMPING], C.WIDTH_HACK_K, C.MODE_D_ROUTING_FILTER_FACTOR,
-        C.MODE_D_FLOW_ROUTING, C.MODE_D_TRUNK_SURFACE,   # gate: D's own trunk default again (Eric, 2026-11-03: V off)
+        C.MODE_D_FLOW_ROUTING,   # gate: trunk_surface was removed (Eric, 2026-12-25)
         # gate: under MFD, D's routing, the parallel_erode default follows the threading layer (ED-168; pinned in test_threading.py)
         threading_layer() in C.MFD_PARALLEL_ERODE_LAYERS)
     assert siim2d(dict(_D, mode='d')).regime_switch
@@ -543,12 +537,12 @@ def test_mode_d_defaults_resolve():
 
 def test_mode_d_explicit_values_win():
     # gate: widening_rate joins the knobs whose explicit value wins (mode D's own default since 2026-12-01)
-    kw = dict(inner_relax=1.0, width_hack_k=0.5, trunk_surface=True,
+    kw = dict(inner_relax=1.0, width_hack_k=0.5,
               routing_filter_factor=0.0, parallel_erode=True, channel_bed_bar=2.0, widening_rate=3.0)
     assert kw['channel_bed_bar'] != _constants.REGIME_BED_BAR      # an explicit value, not the default
     m = siim2d(dict(_D, **kw))
     assert {k: getattr(m, k) for k in kw} == kw
-    assert m.regime_switch      # gate: the V is now an explicit value (default off since 2026-11-03), checked in kw
+    assert m.regime_switch
     # gate: flow_routing left kw 2026-11-13: mode D accepts MFD alone (test_mode_d_contradictions_raise)
     assert siim2d(_D).channel_bed_bar == _constants.REGIME_BED_BAR
     assert siim2d(dict(_D, mode='C')).channel_bed_bar is None
@@ -660,7 +654,7 @@ def test_sheet_ice_loads_the_plate_as_a_slab():
     fp = 1500.0 * (1.0 - 1e6 / (12.0 * 2500.0 ** 2))
     for s, ice_m in ((None, fp), (1.0, fp), (0.0, 1000.0), (0.5, 0.5 * (fp + 1000.0))):
         glacial_flexure_step(np.zeros(shape), np.zeros(shape), np.zeros(shape),
-                             np.full(shape, 1000.0), 5.0, 1e6, 2800.0, 3200.0, 2e4, 0,
+                             np.full(shape, 1000.0), 5.0, 2800.0, 3200.0, 2e4, 0,
                              shape, (4e3, 4e3), np.zeros(shape), True, capture,
                              s_conf=None if s is None else np.full(shape, s))
         np.testing.assert_allclose(seen['load'], rock * ice_m)

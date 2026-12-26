@@ -1,17 +1,14 @@
-"""Mode D's valley <-> sheet devices (``constants.HC_SHEET``): the five valley
+"""Mode D's valley <-> sheet devices (``constants.HC_SHEET``): the valley
 devices consume a per-cell confinedness s (1 = valley, 0 = sheet). Built as
 gates 1-6 of the valley <-> sheet switch (decisions/2026-10-17-switch-build-
 decisions.md, private), whose fullness source was retired on 2026-11-03; mode
 D's channel/sheet reading is now the only source of s (its own tests: test_mode_d.py).
 
-1. each device at unit level — the V blended per SOURCE (the Astra review's two
-   configurations), the carve per source, the footprint, the filter's fade, the
+1. each device at unit level — the carve per source, the footprint, the filter's fade, the
    border rule and the datum's ends;
 2. on mode-D runs: the per-cell datum contract (``hc_cell_out``), the datum's
-   plumbing into the kernel and the router, the coexistence rule
-   (fabricate+blend -> filter) through the FIREWALL spies, and mode D admitting
-   the two router devices together (the valley limit with the V live is
-   test_mode_d.py::test_valley_limit_is_mode_c).
+   plumbing into the kernel and the router, and the filter's fade through the
+   FIREWALL spies.
 """
 import numpy as np
 import pytest
@@ -21,9 +18,7 @@ from siim._core import driver as drv
 from siim._core.router import InhouseRouter
 from siim._core.step import (hc_cell_field, border_inherits,
                              accumulate_glacial_flow, carve_bed,
-                             filter_routing_surface, _fabricate_trunk_surface)
-from siim._core.driver import _edge_border_mask
-from siim.siim2d import siim as siim2d
+                             filter_routing_surface)
 from siim.tests.test_mode_d import _D
 from siim.tests.test_sheet_knobs import _spy_firewall, _run
 
@@ -33,59 +28,16 @@ HC = float(_constants.HC_OVER_H)
 # bed change is the denudation alone.
 _MIXED = dict(_D, U=0.0, border_bed_uplift=0.0, D=0.0, flexure=False)
 
-# The coexistence fixture: mode D's valley fixture (channel and sheet cells
-# side by side, the sheet thick enough for the filter to open windows,
-# f*H*(1 - s)/dx > 1/2 at dx 250) with the trunk fixture's knobs (the V on, one
-# undamped pass, D 1, flexure, sediment).
-_COEXIST = dict(_D, trunk_surface=True, inner_passes=1, inner_relax=1.0, D=1.0, flexure=True,
-                track_sediment=True)
+# The filter fixture: mode D's valley fixture (channel and sheet cells side by
+# side, the sheet thick enough for the filter to open windows,
+# f*H*(1 - s)/dx > 1/2 at dx 250), one undamped pass, D 1, flexure, sediment.
+_FILTER = dict(_D, inner_passes=1, inner_relax=1.0, D=1.0, flexure=True,
+               track_sediment=True)
 
 
 # ---------------------------------------------------------------------------
 # 1. the devices, unit level
 # ---------------------------------------------------------------------------
-def _fabricate(zb, H, s_conf, alpha_g=5.0, dx=500.0, k_dip=1.0):
-    ny, nx = zb.shape
-    border = _edge_border_mask(['fixed_value', 'fixed_value', 'looped', 'looped'], (ny, nx))
-    scratch = (np.empty((ny, nx)), np.empty((ny, nx)), np.empty((ny, nx), dtype=np.int64))
-    zs = zb + HC * H
-    return zs, _fabricate_trunk_surface(zs, zb, H, border, alpha_g, dx, dx, k_dip, 1e-3,
-                                        *scratch, True, False, s_conf=s_conf)
-
-
-@pytest.mark.pin
-def test_trunk_v_is_blended_per_source():
-    """The Astra review's two configurations (2026-10-17). A straight trunk
-    (H 500, s = 1) between icy flanks (H 200, s = 0) keeps its WHOLE V: the
-    flanks stand above the trunk on the router surface as in the unswitched V
-    (a target-s blend would drop them below it and send the flow off the
-    trunk). A thick sheet source (s = 0) owning thin cells (s = 1) fabricates
-    nothing: those cells keep the dynamic surface."""
-    ny, nx, dx = 9, 21, 500.0
-    zb = np.repeat((2000.0 - 0.05 * np.arange(nx) * dx)[None, :], ny, axis=0)
-    H = np.full((ny, nx), 200.0); H[4] = 500.0
-    s = np.zeros((ny, nx)); s[4] = 1.0
-    zs, V = _fabricate(zb, H, None)
-    _, blended = _fabricate(zb, H, s)
-    _, ones = _fabricate(zb, H, np.ones((ny, nx)))
-    np.testing.assert_array_equal(ones, V)
-    assert (V != zs).any(), "the V was inert: vacuous"
-    rows = slice(2, 7)                                 # the trunk's footprint (R = 2.5 cells)
-    np.testing.assert_array_equal(blended[rows, 1:-1], V[rows, 1:-1])
-    assert (blended[3, 1:-1] > blended[4, 1:-1]).all() and (blended[5, 1:-1] > blended[4, 1:-1]).all()
-    # a sheet source: nothing fabricated on the thin cells it owns
-    H = np.full((ny, nx), 30.0); H[4, 10] = 1000.0
-    s = np.ones((ny, nx)); s[4, 10] = 0.0
-    zs, V = _fabricate(zb, H, None)
-    _, blended = _fabricate(zb, H, s)
-    assert (V != zs).sum() > 20, "the sheet source's footprint was inert: vacuous"
-    np.testing.assert_array_equal(blended, zs)
-    # half a source: half the V
-    s[4, 10] = 0.5
-    _, half = _fabricate(zb, H, s)
-    np.testing.assert_allclose(half, zs + 0.5 * (V - zs), rtol=0, atol=1e-9)
-
-
 def test_border_inherits_the_dominant_donor():
     """The kernel's ``dom`` rule: the icy donor with the most ice, the lowest
     index on a tie; borders without icy donors keep their value."""
@@ -341,13 +293,12 @@ def test_datum_reaches_the_kernel_and_the_router(monkeypatch):
 
 
 @pytest.mark.pin
-def test_router_devices_coexist_fabricate_blend_filter(monkeypatch):
-    """The coexistence rule, pinned through the FIREWALL spies on a mode-D
-    fixture where the V's footprint is live, the filter opens windows and both
-    s values occur: the router input is ``filter(V*s + dynamic*(1 - s),
-    H*(1 - s))`` exactly (H the kernel's entering iterate); the accumulator, the diffusion, the transect, the
+def test_the_filter_fades_with_s_and_reaches_the_router_alone(monkeypatch):
+    """Pinned through the FIREWALL spies on a mode-D fixture where the filter
+    opens windows and both s values occur: the router input is
+    ``filter(dynamic, H*(1 - s))`` exactly (H the kernel's entering iterate); the accumulator, the diffusion, the transect, the
     kernel, the carve, the flexure load and the staged outputs are untouched by
-    either device."""
+    it."""
     rec = _spy_firewall(monkeypatch)
     s_rec, filt, sm_rec = [], [], []
     real_bi, real_filter, real_sm = drv.border_inherits, drv.filter_routing_surface, drv.smooth_icy
@@ -365,25 +316,23 @@ def test_router_devices_coexist_fabricate_blend_filter(monkeypatch):
         filt.append((zs.copy(), H.copy(), out))
         return out
     monkeypatch.setattr(drv, 'filter_routing_surface', filter_spy)
-    m = _run(_COEXIST, mode='D', trunk_surface=True)   # the fixture's explicit (1, 1.0): one pass
+    m = _run(_FILTER)   # the fixture's explicit (1, 1.0): one pass
     assert m.regime_switch and m.routing_filter_factor == 2.0
     steps, shape = m.H_out.shape[0] - 1, m.H_out[0].shape   # nt_out = nt
-    assert len(rec['routed']) == len(rec['fab_out']) == len(filt) == steps
+    assert len(rec['routed']) == len(filt) == steps   # gate: the trunk V was removed (Eric, 2026-12-25)
     assert len(s_rec) == steps                 # once per step, after the passes
     s_used = [np.ones(shape)] + s_rec[:-1]     # the passes use the previous step's s
     # gate: since 2026-11-13 s relaxes toward the class (constants.REGIME_SWAP_STEPS),
     # so the vacuity check asks for a sheet-leaning cell, not s == 0 exactly
     assert any((s < 0.5).any() for s in s_rec) and any((s == 1).any() for s in s_rec), \
         "s took one value: vacuous"
-    live = sum(int((v != d).sum()) for v, d in zip(rec['fab_out'], rec['surface']))
     moved = sum(int((o != z).sum()) for z, _, o in filt)
-    assert live > 0 and moved > 0, (live, moved)
+    assert moved > 0, moved
     for k in range(steps):
         s, H = s_used[k], rec['kernel_H'][k].reshape(shape)
-        dyn, V = rec['surface'][k], rec['fab_out'][k]     # V: blended per source inside
+        dyn = rec['surface'][k]
         zs_in, H_in, out = filt[k]
-        np.testing.assert_array_equal(rec['fab_in'][k], dyn)
-        np.testing.assert_array_equal(zs_in, V)
+        np.testing.assert_array_equal(zs_in, dyn)
         # gate: routing_relax (H_eff != raw H) was removed 2026-11-04: the
         # filter thickness is the raw entering iterate
         np.testing.assert_array_equal(H_in, H * (1.0 - s))
@@ -402,8 +351,3 @@ def test_router_devices_coexist_fabricate_blend_filter(monkeypatch):
         np.testing.assert_array_equal(zb_d.ravel(), rec['eroded_zb'][k])   # before the carve
     assert len(rec['diag']) == steps
     assert (m.hc_cell_out[-1] < HC).any()
-
-
-def test_mode_d_admits_filter_with_trunk():
-    m = siim2d(dict(_D, trunk_surface=True))
-    assert m.trunk_surface and m.routing_filter_factor == 2.0 and m.regime_switch

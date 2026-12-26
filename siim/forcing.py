@@ -15,6 +15,8 @@ Both ``siim.siim1d`` and ``siim.siim2d`` accept a scalar or a length-``nt``
 array for ``zELA``, ``U``, and ``P``. numpy-only (no model import), so this
 stays a cheap import.
 """
+from pathlib import Path
+
 import numpy as np
 
 
@@ -128,3 +130,49 @@ def interp_forcing(T, nt, times, values, left=None, right=None, to=0.0):
     """
     t = np.linspace(to, T, nt)
     return t, np.interp(t, times, values, left=left, right=right)
+
+
+def _read_topography(src, coords):
+    """The long-format initial-topography table of a pandas DataFrame or CSV
+    file: columns ``coords`` and 'topography__elevation' checked, latest slice
+    of an optional 'time' column kept. Shared by the 1D and 2D loaders."""
+    import pandas as pd
+
+    if isinstance(src, (str, Path)):
+        df = pd.read_csv(src)
+    elif isinstance(src, pd.DataFrame):
+        df = src
+    else:
+        raise TypeError(
+            f"initial_topography must be an ndarray, pandas DataFrame, or "
+            f"CSV filename; got {type(src).__name__}")
+
+    missing = {*coords, 'topography__elevation'} - set(df.columns)
+    if missing:
+        raise ValueError(
+            f"initial_topography source missing column(s): {sorted(missing)}")
+    if 'time' in df.columns:
+        df = df[df['time'] == df['time'].max()]
+    return df
+
+
+def _check_topography(z):
+    """An initial topography as floats; refused where it holds gaps (NaN, inf
+    or a raster's nodata value), whatever it was read from."""
+    z = np.asarray(z, dtype=float)
+    # the usual raster fill values: no bed stands at exactly these, or 100 km off
+    gap = ~(np.abs(z) < 1e5) | np.isin(z, (-9999.0, -32767.0, -32768.0))
+    if gap.any():
+        raise ValueError(f"initial_topography has {np.count_nonzero(gap)} of {z.size} cells "
+                         f"that are NaN, infinite or nodata (such as {z[gap][0]:g}): "
+                         "fill or crop the gaps first")
+    return z
+
+
+def _uniform_step(x, name):
+    """The spacing of an initial-topography axis; raises if it is not uniform."""
+    diffs = np.diff(x)
+    if not np.allclose(diffs, diffs[0]):
+        raise ValueError(
+            f"initial_topography {name} coordinates are not uniformly spaced")
+    return float(diffs[0])

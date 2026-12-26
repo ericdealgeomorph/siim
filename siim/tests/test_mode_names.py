@@ -160,18 +160,18 @@ def test_siim2d_mode_C_equals_bare_default_bit_for_bit():
     np.testing.assert_array_equal(m_c.z_out, m_b.z_out)
 
 
-# --- Mode-C standard defaults (trunk_surface / widening_rate) and the damping --
+# --- Mode-C standard defaults (widening_rate) and the damping ----------------
 
 def test_mode_C_standard_defaults_resolve(both_drivers):
     """Mode C (mode B + carve — including the bare 2D default) resolves the
-    mode-C standard: trunk_surface OFF (since 2026-11-20), widening_rate 15 (3 until 2026-12-01),
+    mode-C standard: widening_rate 15 (3 until 2026-12-01),
     and the mode-B/C damping (undamped since 2026-12-12)."""
     if both_drivers == 'xsimlab':
         pytest.skip('construction-time defaults; the xsimlab arm only changes the driver')
     for cfg in ({**_SMALL_2D, 'mode': 'C'}, _SMALL_2D):   # explicit C and bare default
         m = siim2d(cfg)
         assert m.mode == 'B' and m.carve_width is True
-        assert m.trunk_surface is False   # gate: the mode-C standard turned it off (Eric, 2026-11-20)
+        # gate: trunk_surface was removed (Eric, 2026-12-25)
         # gate: the B/C default damping moved from routing_relax 0.5 (removed) to the
         # adaptive_capped preset (decisions/2026-11-04-bc-damping-omega-passes.md, private),
         # then to the adaptive preset (Eric, 2026-11-05), then undamped (Eric, 2026-12-12)
@@ -218,32 +218,8 @@ def test_inner_damping_rejects(kw, match):
         siim2d({**_SMALL_2D, **kw})
 
 
-def test_plain_mode_B_keeps_standard_off():
-    """Plain mode B (no carve) and mode A keep trunk_surface off (the mode-C
-    standard applies only to carved runs)."""
-    b = siim2d({**_SMALL_2D, 'mode': 'B', 'carve_width': False})
-    # gate: routing_relax was removed (Eric, 2026-11-04)
-    assert b.trunk_surface is False
-    a = siim2d({**_SMALL_2D, 'mode': 'A'})
-    assert a.trunk_surface is False
-
-
-def test_mode_C_explicit_flags_win():
-    """An explicit user value overrides the mode-C standard, in both directions."""
-    off = siim2d({**_SMALL_2D, 'mode': 'C', 'trunk_surface': False,
-                  'widening_rate': 1.0})
-    # gate: routing_relax was removed (Eric, 2026-11-04)
-    assert off.trunk_surface is False
-    assert off.widening_rate == 1.0
-    # plain mode B can still opt IN explicitly.
-    on = siim2d({**_SMALL_2D, 'mode': 'B', 'carve_width': False,
-                 'trunk_surface': True})
-    assert on.trunk_surface is True
-
-
-def test_mode_A_rejects_explicit_standard_flags():
-    with pytest.raises(ValueError):
-        siim2d({**_SMALL_2D, 'mode': 'A', 'trunk_surface': True})
+def test_an_explicit_widening_rate_wins():
+    assert siim2d({**_SMALL_2D, 'mode': 'C', 'widening_rate': 1.0}).widening_rate == 1.0
 
 
 # --- glacial_processes front door (fastscape citizens) ----------------------

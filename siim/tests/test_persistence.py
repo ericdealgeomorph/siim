@@ -1,22 +1,58 @@
 """Focused tests for the versioned siim2d pickle envelope."""
 import importlib
+import json
 import pickle
+import warnings
 
 import numpy as np
+import pandas as pd
 import pytest
 import xarray as xr
 
-from siim import __version__
+from siim import __version__, constants
 
 
 siim2d_module = importlib.import_module("siim.siim2d")
 siim2d = siim2d_module.siim
 
 
+@pytest.mark.parametrize('case', ['mode_D', 'table', 'frame', 'ell', 'zT_overtopping'])
+def test_the_parameters_in_ds_out_rebuild_the_run(case, tmp_path):
+    """``siim_parameters`` holds what the run used: mode D's own defaults, the
+    grid of a topography table, and no default that was replaced on the way."""
+    x, y = np.meshgrid(500.0 * np.arange(12), 500.0 * np.arange(9))
+    table = pd.DataFrame({'x': x.ravel(), 'y': y.ravel(),
+                          'topography__elevation': (900.0 + 0.1 * x * np.sin(y / 900.0)).ravel()})
+    table.to_csv(tmp_path / 'z.csv', index=False)
+    given, expected = {
+        'mode_D': (dict(mode='D', nx=19, ny=19, Lx=9e3, Ly=9e3, P=None),
+                   dict(mode='D', flow_routing='mfd', inner_damping='adaptive', carve_width=True,
+                        widening_rate=constants.MODE_D_WIDENING_RATE,
+                        routing_filter_factor=constants.MODE_D_ROUTING_FILTER_FACTOR,
+                        channel_bed_bar=constants.REGIME_BED_BAR, zELA=constants.ZELA,
+                        P=constants.P)),
+        'table': (dict(initial_topography=str(tmp_path / 'z.csv')),
+                  dict(nx=12, ny=9, Lx=5500.0, Ly=4000.0)),
+        'frame': (dict(initial_topography=table, mode='A'), dict(nx=12, ny=9, closure_flux='cell')),
+        'ell': (dict(nx=9, ny=9, ell=1.5, zELA=600.0), dict(ell=1.5, nu=None)),
+        'zT_overtopping': (dict(mode='B', nx=41, ny=41, Lx=2e4, Ly=2e4, zT=900.0,
+                                overtopping_router=True),
+                           dict(zT=900.0, zELA=None, overtopping_radius=constants.OVERTOPPING_RADIUS)),
+    }[case]
+    m = siim2d(dict(given, T=4e3, nt=5, nt_out=2, seed=1, progress_bar=False)); m.run()
+    params = json.loads(m.ds_out.attrs['siim_parameters'])
+    assert {k: params[k] for k in expected} == expected
+    if case == 'frame':
+        params['initial_topography'] = np.asarray(params['initial_topography'])
+    again = siim2d(params); again.run()
+    xr.testing.assert_identical(again.ds_out, m.ds_out)
+    assert again.analytical.Lt == m.analytical.Lt or np.isnan(m.analytical.Lt)
+
+
 def _model_for_save():
     """A minimal object is enough to exercise envelope serialization."""
     model = object.__new__(siim2d)
-    model._user_params = {}
+    model._user_params, model._removed_on = {}, {}
     model.ds_out = xr.Dataset()
     return model
 
@@ -206,3 +242,87 @@ def test_load_drops_removed_routing_relax_with_a_warning(tmp_path, monkeypatch):
         loaded = siim2d.load(path)
     assert loaded._user_params == {"progress_bar": False}
     assert loaded.ds_out.identical(payload["ds_out"])
+
+
+@pytest.mark.parametrize("removed", [
+    {"routing_relax": 0.5},
+    {"trunk_surface": True, "trunk_dip_k": 0.8},
+    {"toe_slope_correction_2d": True},
+    {"footprint_from_H": True},
+    {"footprint_width_factor": 3.2},
+])
+def test_a_run_made_with_a_removed_option_does_not_run_again(tmp_path, monkeypatch, removed):
+    """A saved run with a removed option switched on loads its outputs with a
+    warning, refuses to run (it would be another model), and keeps the option
+    when saved again, so the copy refuses too."""
+    monkeypatch.setattr(siim2d, "_unpack_outputs", lambda self: None)
+    payload = _valid_payload()
+    payload["_user_params"] = removed
+    _dump(tmp_path / "old.pkl", payload)
+    name = next(iter(removed))
+    with pytest.warns(RuntimeWarning, match=name):
+        loaded = siim2d.load(tmp_path / "old.pkl")
+    with pytest.raises(RuntimeError, match=f"was run with {name}"):
+        loaded.run()
+    with pytest.warns(RuntimeWarning, match=name):
+        again = siim2d.load(loaded.save(tmp_path / "again"))
+    with pytest.raises(RuntimeError, match=f"was run with {name}"):
+        again.run()
+
+
+def test_a_removed_option_left_off_loads_as_an_ordinary_run(tmp_path, monkeypatch):
+    """Removed options at the setting that changed nothing are dropped quietly."""
+    monkeypatch.setattr(siim2d, "_unpack_outputs", lambda self: None)
+    monkeypatch.setattr(siim2d, "_run_inhouse", lambda self, hooks: None)
+    payload = _valid_payload()
+    payload["_user_params"] = {"routing_relax": 0.0, "router_backend": "inhouse_d8",
+                               "numerics_backend": "inhouse", "progress_bar": False,
+                               "trunk_surface": False, "trunk_dip_k": 0.6,
+                               "toe_slope_correction_2d": False,
+                               "footprint_from_H": False, "footprint_width_factor": 1.0}
+    _dump(tmp_path / "old.pkl", payload)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        loaded = siim2d.load(tmp_path / "old.pkl")
+    assert loaded._user_params == {"progress_bar": False}
+    loaded.run()
+
+
+@pytest.mark.parametrize("version, params, on", [
+    ("0.10.1", {}, True),                                     # mode C is the default
+    ("0.9.10", {"mode": "B", "carve_width": True}, True),
+    ("0.10.1", {"mode": "B"}, False),
+    ("0.10.1", {"mode": "D"}, False),
+    ("0.10.1", {"trunk_surface": False}, False),
+    ("0.11.0", {}, False),
+])
+def test_an_old_mode_c_run_had_the_trunk_surface_by_default(version, params, on):
+    """Before 0.11.0 mode C ran trunk_surface unless told otherwise, so such a
+    run saved without the key was still made with it."""
+    assert siim2d_module._removed_options_on(params, version) == ({"trunk_surface": True} if on else {})
+
+
+@pytest.mark.parametrize("extra", [dict(mode='A'), dict(mode='B', save_closure_pair=True, flexure=True,
+                                                        track_sediment='both'),
+                                   dict(mode='D', nx=19, ny=19, P=np.full((19, 19), 2.0))])
+def test_netcdf_of_a_run_describes_itself(tmp_path, extra):
+    """Every variable names its unit and the attribute it becomes, and the file
+    carries the mode, the version and the parameters."""
+    m = siim2d({**dict(nx=9, ny=9, T=4e3, nt=5, nt_out=2, seed=1, progress_bar=False), **extra})
+    m.run()
+    m.ds_out.to_netcdf(tmp_path / 'run.nc')
+    with xr.open_dataset(tmp_path / 'run.nc') as ds:
+        assert ds.attrs['siim_mode'] == extra['mode'] and ds.attrs['siim_version'] == __version__
+        params = json.loads(ds.attrs['siim_parameters'])
+        assert params['seed'] == 1 and params['ce'] == constants.CE
+        if extra['mode'] == 'D':
+            assert np.array_equal(params['P'], extra['P'])
+        # gate: the first version failed on correct output: an edge that is no outlet is NaN,
+        # and the side labels have no attribute of their own
+        for name, var in ds.variables.items():
+            assert var.attrs['long_name'] and (var.attrs.get('units') or name == 'side'), name
+            attr = var.attrs.get('siim_name')
+            if attr is None:
+                assert name in ('x', 'y', 'side', 'uplift__uplift')
+            else:
+                assert np.array_equal(getattr(m, attr), var.values, equal_nan=True), name

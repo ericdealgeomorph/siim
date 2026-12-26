@@ -13,6 +13,7 @@ from a supplied ice thickness (``initial_ice_thickness``).
    grid and boundaries, its groups whole, the drivers that take it.
 """
 import io
+import warnings
 
 import numpy as np
 import pytest
@@ -48,16 +49,16 @@ def _run(cfg, steps, **ov):
     return m
 
 
-def _assert_continues(full, rest, same_clock=True):
-    """``rest``'s frames are ``full``'s from step ``_N`` on, every stored row
+def _assert_continues(full, rest, same_clock=True, n=_N):
+    """``rest``'s frames are ``full``'s from step ``n`` on, every stored row
     (the basin labels aside, which the battery never gates either)."""
     rows = [v for v in full.ds_out.data_vars if 'basin' not in v]
     assert rows == [v for v in rest.ds_out.data_vars if 'basin' not in v]
     for v in rows:
-        a, b = full.ds_out[v].values[_N:], rest.ds_out[v].values
+        a, b = full.ds_out[v].values[n:], rest.ds_out[v].values
         assert np.array_equal(a, b), f"{v} differs after the restart"
     if same_clock:
-        np.testing.assert_array_equal(full.ds_out.time.values[_N:], rest.ds_out.time.values)
+        np.testing.assert_array_equal(full.ds_out.time.values[n:], rest.ds_out.time.values)
 
 
 def _savez_round_trip(state):
@@ -139,11 +140,57 @@ def test_initial_ice_thickness_is_the_restart_without_carried_devices(case, damp
     cfg = dict(_CASES[case], inner_damping='omega', flexure=False, **damping)
     full = _run(cfg, 2 * _N)
     state = _run(cfg, _N).restart_state()
+    # gate: a mode B state also carries the base level a fall is measured from
     assert set(state) == {'mode', 'grid', 'boundary_status', 'time', 'topography',
-                          'ice_thickness'}
+                          'ice_thickness', 'base_level'}
     rest = _run(cfg, _N, initial_topography=state['topography'], noise_amplitude=0.0,
                 initial_ice_thickness=state['ice_thickness'], to=state['time'])
     _assert_continues(full, rest)
+
+
+def _tent(peak=300.0):
+    r = np.sin(np.pi * np.arange(_NXY) / (_NXY - 1))
+    r[-1] = 0.0
+    return peak * np.outer(r, r)
+
+
+_FALLING = dict(_PHYSICS, **_GRID, mode='B', boundary_status=['fixed_value'] * 4,
+                initial_topography=_tent(), noise_amplitude=0.0)
+
+
+@pytest.mark.pin
+@pytest.mark.parametrize('ov', [dict(), dict(flow_routing='mfd'), dict(zELA=1e5),
+                                dict(zELA=1e5, fluvial_only=True),
+                                dict(zELA=1e5, sides=True), dict(zELA=1e5, dry=True)],
+                         ids=['icy', 'icy_mfd', 'ice_free', 'fluvial_only', 'per_side',
+                              'no_water_at_the_restart'])
+def test_restart_in_the_middle_of_a_fall(ov):
+    """The state carries the last finite base level, so a restart while ``bl``
+    falls (steps of 20 m, one of them at the restart) is the uninterrupted
+    run, bit for bit; without it (a state made before it was carried) the
+    first step's fall is missed, which the constructor says, and only when
+    ``bl`` is falling."""
+    ov = dict(ov)
+    sides = ov.pop('sides', False)
+    bl = -20.0 * np.arange(2 * _N + 1)
+    if ov.pop('dry', False):
+        bl[_N - 1:_N + 2] = -np.inf
+
+    def forcing(series):
+        return dict(bl={'left': series, 'right': 0.0} if sides else series)
+    cfg = dict(_FALLING, **ov)
+    full = _run(cfg, 2 * _N, **forcing(bl))
+    state = _run(cfg, _N, **forcing(bl[:_N + 1])).restart_state()
+    later = dict(to=state['time'], **forcing(bl[_N:]))
+    _assert_continues(full, _run(cfg, _N, state=_savez_round_trip(state), **later))
+
+    old = {k: v for k, v in state.items() if k != 'base_level'}
+    with pytest.warns(UserWarning, match='carries no base level'):
+        _model(cfg, _N, state=old, **later)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        flat = _run(cfg, _N, state=old, to=state['time'], bl=0.0)
+    _assert_continues(flat, _run(cfg, _N, state=state, to=state['time'], bl=0.0), n=0)
 
 
 def _bad(cfg, **ov):

@@ -323,10 +323,6 @@ def test_mode_b_dinf_integration_with_carve():
         'boundary_status': ['fixed_value'] * 4,
         'initial_max_elevation': 800,
         'mode': 'B', 'flow_routing': 'dinf', 'progress_bar': False,
-        # Isolate the carve: pin the mode-C standard flags off so the carve-on /
-        # carve-off twins differ ONLY in carve_width (widening_rate is set on the
-        # carve-on side below).
-        'trunk_surface': False,
     }
     for law, extra in (('eff-exp', {}), ('coulomb',
                                          {'lambda_c': 1e3, 'tau_c': 1.2e5})):

@@ -18,7 +18,7 @@ import numpy as np
 
 from .eroders import _linear_implicit
 from .routing import _flow_accumulate_sd, _levels_sfr
-from .skeleton import _lake_fill_sfr_2d
+from .skeleton import _lake_fill_sfr_2d, _outlets_follow_bl, flat_datum
 from .solvers import LAW_EFFEXP, _solver_fluvial
 from .threads import level_threads
 
@@ -115,16 +115,13 @@ def _fluvial_solve_sfr(zb_flat, water_flux, Ko, n, m, linear, dt, lengths,
 
 
 def run_fluvial_kernel(zb_flat, water_flux, law_code, gp, dt, stack, receivers,
-                       lengths, shape, border_bed_uplift, bl, parallel):
+                       lengths, shape, border_bed_uplift, bl, parallel, bl_prev):
     """:func:`step.run_modeB_kernel` (SFR) with no ice; mutates ``zb_flat``."""
     ny, nx = int(shape[0]), int(shape[1])
     bbu = np.asarray(border_bed_uplift, dtype=np.float64)
     bbu_flat = np.broadcast_to(bbu, (ny, nx)).ravel()
-    bl_arr = np.asarray(bl, dtype=np.float64)
-    if bl_arr.size == ny * nx:
-        bl = np.ascontiguousarray(bl_arr.ravel())
-    else:
-        bl = np.full(ny * nx, float(bl_arr.ravel()[-1]))
+    bl = flat_datum(bl, ny * nx)
+    _outlets_follow_bl(zb_flat, np.zeros(ny * nx), receivers, bl, flat_datum(bl_prev, ny * nx))
     # the eff-exp law's closed form at n = nu = 1 (its fluvial branch too)
     linear = law_code == LAW_EFFEXP and gp.n == 1.0 and gp.nu == 1.0
     par = bool(parallel)

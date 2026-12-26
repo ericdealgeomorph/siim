@@ -29,9 +29,9 @@ Arm map (plan section 3, S3; the Codex review's corrected gates):
   byte-identical in-house vs xsimlab, every guard raises through BOTH
   ``siim2d`` and ``glacial_processes``, and a short eroding run per law stays
   finite and mass-consistent;
-* the valley arms (plan-2026-09-22-mfd-guard-lift.md): the carve and the
-  trunk surface run and engage under MFD, and the trunk dip is router-derived
-  and persists as passed (an omitted dip re-resolves on load).
+* the valley arms (plan-2026-09-22-mfd-guard-lift.md): the carve runs and
+  engages under MFD, and a default persists as passed (an omitted one
+  re-resolves on load).
 """
 import math
 
@@ -568,7 +568,7 @@ _RUN = dict(U=1e-3, zELA=150, beta=1e-2, P=2, alpha_g=12, Ko=2e-6, n=1,
             T=1.2e4, nt=13, nt_out=5, Lx=1e4, Ly=1e4, nx=21, ny=21, seed=7,
             boundary_status=['fixed_value'] * 4, initial_max_elevation=800,
             mode='B', flow_routing='mfd', progress_bar=False,
-            trunk_surface=False, parallel_erode=False)
+            parallel_erode=False)
 
 
 @pytest.mark.pin
@@ -740,107 +740,56 @@ def test_parallel_erode_is_bit_for_bit_under_slope_normalise(law):
     assert np.array_equal(a.H_out, b.H_out)
 
 
-# --- valleys: the carve and the trunk surface under MFD ----------------------
+# --- valleys: the carve under MFD --------------------------------------------
 # (plan-2026-09-22-mfd-guard-lift.md). ``_RUN`` at 250 m: fine enough that
-# alpha_g*H/2 > dx within a few steps, so both devices engage.
+# alpha_g*H/2 > dx within a few steps, so the carve engages.
 _VALLEY_RUN = dict(_RUN, nx=31, ny=31, Lx=7.5e3, Ly=7.5e3)
 
 
-def _spy_valley_devices(monkeypatch):
-    """Per-step counts of the cells the carve moved and of the cells the
-    fabricated trunk surface changed (an unused device records nothing)."""
+def test_mfd_valley_carve_runs_and_engages(monkeypatch):
+    """MFD in valleys: mode C constructs and runs, and its carve moves bed
+    cells."""
     from siim._core import driver as drv
-    carved, fabricated = [], []
-    real_carve, real_fab = drv.carve_bed, drv._fabricate_trunk_surface
+    from siim.siim2d import siim as siim2d
+    carved, real_carve = [], drv.carve_bed
 
     def carve(zb_flat, *a, **kw):
         before = zb_flat.copy()
         real_carve(zb_flat, *a, **kw)
         carved.append(int((zb_flat != before).sum()))
-
-    def fab(zs, *a, **kw):
-        out = real_fab(zs, *a, **kw)
-        fabricated.append(int((out != zs).sum()))
-        return out
     monkeypatch.setattr(drv, 'carve_bed', carve)
-    monkeypatch.setattr(drv, '_fabricate_trunk_surface', fab)
-    return carved, fabricated
-
-
-@pytest.mark.parametrize("kw,carves,fabricates", [
-    # gate: the standard's V is off since 2026-11-20 (Eric); the carve + V path is kept by an explicit opt-in
-    (dict(mode='C', trunk_surface=True), True, True),
-    (dict(mode='C', trunk_surface=False), True, False),
-    (dict(mode='B', carve_width=False, trunk_surface=True), False, True),
-], ids=['carve_and_trunk_surface', 'carve_only', 'trunk_surface_only'])
-def test_mfd_valley_devices_run_and_engage(kw, carves, fabricates, monkeypatch):
-    """MFD in valleys: the carve with the trunk surface (opt-in since
-    2026-11-20), the carve alone and the trunk surface alone all construct and
-    run, and each device really acts —
-    the carve moves bed cells, the fabricated V differs from its input."""
-    from siim.siim2d import siim as siim2d
-    carved, fabricated = _spy_valley_devices(monkeypatch)
-    m = siim2d({**_VALLEY_RUN, **kw})
+    m = siim2d({**_VALLEY_RUN, 'mode': 'C'})
     m.run(driver='inhouse')
     assert np.isfinite(m.z_out).all() and np.isfinite(m.H_out).all()
     assert (m.H_out >= 0.0).all() and m.H_out[-1].max() > 0.0
-    assert (sum(carved) > 0) == carves, carved
-    assert (sum(fabricated) > 0) == fabricates, fabricated
+    assert sum(carved) > 0, carved
 
 
-# --- the router-derived trunk dip (constants.TRUNK_DIP_K_MFD) ----------------
-
-def test_trunk_dip_is_router_derived():
-    """``trunk_dip_k=None`` (the default) resolves to TRUNK_DIP_K_MFD under MFD
-    and TRUNK_DIP_K under D8 / D-inf; an explicit value, zero included, wins."""
-    from siim._core.router import ROUTING_KINDS
-    from siim.siim2d import siim as siim2d
-    assert siim2d(dict(_RUN)).trunk_dip_k == _constants.TRUNK_DIP_K_MFD == 1.0
-    for kind in ('single', 'dinf'):
-        m = siim2d({**_RUN, 'flow_routing': kind})
-        assert m.trunk_dip_k == _constants.TRUNK_DIP_K == 0.6
-    for kind in ROUTING_KINDS:
-        for k in (0.0, 1.3):
-            m = siim2d({**_RUN, 'flow_routing': kind, 'trunk_dip_k': k})
-            assert m.trunk_dip_k == k
+_SAVE_RUN = {**_VALLEY_RUN, 'mode': 'C', 'T': 2e3, 'nt': 3, 'nt_out': 2}
 
 
-@pytest.mark.parametrize("bad", [-0.1, float('nan'), float('inf'), True])
-def test_trunk_dip_validation_rejects(bad):
-    from siim.siim2d import siim as siim2d
-    with pytest.raises(ValueError, match="trunk_dip_k"):
-        siim2d({**_RUN, 'trunk_dip_k': bad})
-
-
-# gate: mode C's trunk surface is off by default since 2026-11-20; the dip round-trip needs it on
-_DIP_RUN = {**_VALLEY_RUN, 'mode': 'C', 'trunk_surface': True,
-            'T': 2e3, 'nt': 3, 'nt_out': 2}
-
-
-@pytest.mark.parametrize("dip", [None, 0.0, 1.3],
+@pytest.mark.parametrize("rate", [None, 0.0, 1.3],
                          ids=['omitted', 'explicit_zero', 'explicit'])
 @pytest.mark.parametrize("model", ['siim2d', 'escarpment'])
-def test_trunk_dip_round_trips_save_load(model, dip, tmp_path, monkeypatch):
-    """The dip persists as passed, like every sentinel default: an explicit
-    value round-trips exactly, and an omitted one is stored as ``None`` and
-    reloads as the value the constants give AT LOAD TIME (the default is moved
-    between save and load to prove it)."""
+def test_a_default_round_trips_save_load(model, rate, tmp_path, monkeypatch):
+    """Parameters persist as passed: an explicit value round-trips exactly, and
+    an omitted one is not stored and reloads as the value the constants give AT
+    LOAD TIME (the default is moved between save and load to prove it)."""
     if model == 'siim2d':
         from siim.siim2d import siim as cls
     else:
         from siim.escarpment import siim_escarpment as cls
     monkeypatch.chdir(tmp_path)
-    params = dict(_DIP_RUN) if dip is None else {**_DIP_RUN, 'trunk_dip_k': dip}
-    m = cls(params)
+    m = cls(dict(_SAVE_RUN) if rate is None else {**_SAVE_RUN, 'widening_rate': rate})
     m.run()
-    assert m.trunk_surface and m.trunk_dip_k == (1.0 if dip is None else dip)
-    assert m._user_params.get('trunk_dip_k') == dip
-    path = m.save(f'dip_roundtrip_{model}')
-    monkeypatch.setattr(_constants, 'TRUNK_DIP_K_MFD', 1.7)
+    assert m.widening_rate == (_constants.DEFAULT_WIDENING_RATE if rate is None else rate)
+    assert m._user_params.get('widening_rate') == rate
+    path = m.save(f'roundtrip_{model}')
+    monkeypatch.setattr(_constants, 'DEFAULT_WIDENING_RATE', 1.7)
     back = cls.load(str(path))
     assert type(back) is cls
     assert back._user_params == m._user_params
-    assert back.trunk_dip_k == (1.7 if dip is None else dip)
+    assert back.widening_rate == (1.7 if rate is None else rate)
     assert np.array_equal(back.H_out, m.H_out)
 
 
@@ -852,9 +801,9 @@ def test_load_warns_on_a_version_mismatch(tmp_path, monkeypatch):
     import warnings
     siim2d_module = importlib.import_module('siim.siim2d')
     monkeypatch.chdir(tmp_path)
-    m = siim2d_module.siim(dict(_DIP_RUN))
+    m = siim2d_module.siim(dict(_SAVE_RUN))
     m.run()
-    path = str(m.save('dip_version'))
+    path = str(m.save('version'))
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
         siim2d_module.siim.load(path)
@@ -870,9 +819,6 @@ _GUARDS = [
     ('mode A', dict(mode='A'), "mode 'B' or 'C'"),
     ('cell closure', dict(closure_flux='cell'), "closure_flux"),
     ('rectangular cells', dict(Ly=2e4), "square cells"),
-    ('filter with the trunk surface',
-     dict(mode='C', trunk_surface=True, routing_filter_factor=2.0),
-     "trunk_surface"),
 ]
 
 

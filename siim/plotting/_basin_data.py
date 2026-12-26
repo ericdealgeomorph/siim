@@ -183,6 +183,8 @@ def sediment_history_data(m, n_basins, ref, quantity):
     if quantity not in ('volume', 'flux'):
         raise ValueError("quantity must be 'volume' or 'flux'")
     attr = 'eroded_volume_out' if quantity == 'volume' else 'sediment_flux_out'
+    if not hasattr(m, 'ds_out'):
+        raise RuntimeError("no simulation output: call run() first")
     if not hasattr(m, attr):
         raise RuntimeError("No per-node sediment outputs found — re-run the "
                            "model with track_sediment=True (or 'both', which "

@@ -5,6 +5,7 @@ import warnings
 
 import numpy as np
 import pytest
+from scipy.optimize import brentq
 from siim import constants
 from siim._core.solvers import _scale_coulomb_terms, _solve_H_scale_coulomb
 from siim.siim1d import siim as siim1d
@@ -61,12 +62,26 @@ def test_implicit_step_solves_the_erosion_law():
         assert m.z[j] - m.z_o[j] + m.dt * E == pytest.approx(0.0, abs=1e-6)
 
 
-def test_toe_correction_off_without_a_sliding_toe():
-    # phi_t = 4/3 - 2 xi needs xi > 1/6 for the toe correction
-    assert siim1d(dict(BASE)).toe_slope_correction is True
-    with pytest.warns(UserWarning, match="toe_slope_correction is off"):
-        m = siim1d(dict(BASE, xi=0.0))
-    assert m.toe_slope_correction is False
+@pytest.mark.parametrize("xi", [0.0, 0.2, 0.45, 5.0 / 9.0, 0.9])
+def test_toe_exponent_is_the_steady_toe(xi):
+    # -dlnS/dlnQ of kt u_b = V (Q/Q_XI_REF)^xi as Q -> 0, solved for S on the law's own closure
+    m = siim1d(dict(BASE, xi=xi))
+    assert m.toe_slope_correction is True
+
+    def lnS(q):
+        def f(lnS):
+            S = np.exp(lnS)
+            H = _solve_H_scale_coulomb(q * constants.Q_XI_REF, S, 1.0, 0.0, CG, LC, LAM_TAU, CLAMP)
+            phi = _scale_coulomb_terms(H, S, LC, LAM_TAU, CLAMP)[0]
+            return np.log(q * constants.Q_XI_REF * phi / ((1.0 + phi) * constants.ALPHA_G * H * H)
+                          / (38.0 * q ** xi))
+        # ice too gentle slides too slowly, so f rises through 0 from the left
+        s = np.linspace(np.log(1e-9), np.log(1e8), 3000)
+        v = np.array([f(x) for x in s])
+        k = np.flatnonzero((v[:-1] < 0.0) & (v[1:] >= 0.0))[-1]
+        return brentq(f, s[k], s[k + 1], xtol=1e-12)
+    local = -(lnS(1.1e-9) - lnS(1e-9)) / np.log(1.1)
+    assert m.phi_toe == pytest.approx(local, abs=0.01)
 
 
 @pytest.mark.parametrize("mode", ["A", "B"])

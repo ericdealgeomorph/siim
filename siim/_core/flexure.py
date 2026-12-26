@@ -81,7 +81,7 @@ _G = 9.81              # gravity [m s^-2] -- fortran's flexure g (NOT constants.
 
 def _pad_load(load, free_top, free_bottom, free_left, free_right, wrap_y=False,
               wrap_x=False):
-    """Embed ``load`` (ny, nx) in a >=2x, fast-FFT-length grid: mirror-reflect
+    """Embed ``load`` (ny, nx) centred in a >=2x, fast-FFT-length grid: mirror-reflect
     the load across each FREE (no-reflection at fixed) edge -- a symmetric
     extension that gives the zero-gradient (free) plate edge the fortran ``addw``
     reflection imposes -- and zero-pad the fixed edges (clamped far field) plus
@@ -106,9 +106,9 @@ def _pad_load(load, free_top, free_bottom, free_left, free_right, wrap_y=False,
         if wrap:                    # a looped axis is periodic: no pad, no clamp
             continue
         big = fft.next_fast_len(2 * n)
-        pad = big - n
-        lo = pad // 2
-        hi = pad - lo
+        while (big - n) % 2:        # an odd pad would clamp one side a cell further out
+            big = fft.next_fast_len(big + 1)
+        lo = hi = (big - n) // 2
         # reflect (mirror about the boundary node) on free sides
         rlo = lo if free_lo else 0
         rhi = hi if free_hi else 0

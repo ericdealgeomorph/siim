@@ -22,9 +22,9 @@ The 1D model has no `save`; keep its arrays with NumPy (`np.savez`).
 ## 2D arrays
 
 `m.ds_out` is an in-memory xarray Dataset with coordinates `x`, `y` (m) and
-`time` (yr); `m.ds_out.to_netcdf('run.nc')` writes it to netCDF. The attributes
-below are NumPy arrays of shape `(n_frames, ny, nx)` taken from it, with
-`m.output_times` (yr).
+`time` (yr). The attributes below are NumPy arrays of shape
+`(n_frames, ny, nx)` taken from it, with `m.output_times` (yr). Row 0 is the
+`bottom` edge (`y = 0`) and column 0 the `left`.
 
 | attribute | units | meaning |
 |---|---|---|
@@ -34,7 +34,7 @@ below are NumPy arrays of shape `(n_frames, ny, nx)` taken from it, with
 | `area_out` | m² | drainage area |
 | `Qg_out`, `Qf_out` | m³/yr | ice and water discharge |
 | `erosion_rate_out` | m/yr | erosion rate |
-| `denudation_out` | m | rock removed in the step, carving included |
+| `denudation_out` | m | rock removed in the step, carving and the drop of an outlet under a falling `bl` included |
 | `receivers_out`, `stack_out`, `basin_out` | | receiver of each cell, routing order, basin id |
 | `lengths_out` | m | distance to the receiver |
 | `rebound_out` | m | flexural displacement (`flexure=True`) |
@@ -48,6 +48,36 @@ sediment-edge arrays run over the edges `['left', 'right', 'bottom', 'top']`
 and read NaN on an edge that is not an outlet. In modes B to D the stored topography is the bed, and
 `z_out = zb_out + hc_over_H*H_out` (`hc_cell_out*H_out` in mode D); in mode A
 it is the ice surface, with the bed kept as a separate field.
+
+**netCDF.** `m.ds_out.to_netcdf('run.nc')` writes the run to netCDF (it needs
+`scipy` or `netCDF4`). Every variable carries its `units`, `long_name` and
+`siim_name`, the attribute above that it becomes; the file's own attributes give
+`siim_mode`, `siim_version` and, as JSON, every parameter at the value the run used,
+so `siim(json.loads(ds.attrs['siim_parameters']))` builds the same model. A `null`
+follows from another parameter (`mu` from `nu`). A run without a `seed` starts from
+new random relief each time, so set one if you want the same landscape again. Three
+things to put back yourself: an `initial_topography` passed as an array or DataFrame is a list there (use
+`np.asarray`), arrays over 10 000 values are noted by shape only, and a start
+`state` is not stored.
+
+| variable in `ds_out` | attribute |
+|---|---|
+| `topography__elevation` | `zb_out` in modes B to D, `z_out` in mode A |
+| `glacial_spl__bedrock_surface` | `zb_out` (mode A only) |
+| `glacial_spl__ice_thickness` | `H_out` |
+| `glacial_flow__ice_flux`, `glacial_flow__water_flux` | `Qg_out`, `Qf_out` |
+| `glacial_flow__area` | `area_out` |
+| `glacial_flow__receivers_2d`, `glacial_flow__stack_2d`, `glacial_flow__basin_ids` | `receivers_out`, `stack_out`, `basin_out` |
+| `glacial_spl__erosion_rate`, `glacial_spl__denudation` | `erosion_rate_out`, `denudation_out` |
+| `sediment__flux`, `sediment__cumulative` | `sediment_flux_out`, `eroded_volume_out` |
+| `sediment__edge_flux`, `sediment__edge_cumulative` | `sediment_edge_flux_out`, `sediment_edge_cumulative_out` |
+| `flexure__rebound` | `rebound_out` |
+| `glacial_spl__hc_cell`, `glacial_spl__channel` | `hc_cell_out`, `channel_out` |
+| `glacial_spl__closure_ice_flux`, `glacial_spl__closure_ice_thickness` | `closure_Qg_out`, `closure_H_out` |
+| `uplift__uplift` | none: the imposed uplift of each step (m) |
+
+The ice surface of modes B to D and `lengths_out` are derived, so they are not in
+the file.
 
 **Frame timing.** Each saved frame pairs the topography at its time with the
 ice thickness, fluxes and erosion of the step that follows, one `dt` later. So

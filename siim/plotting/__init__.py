@@ -15,7 +15,7 @@ class siim_plotter(MapMixin, ProfileMixin, LandscapeMixin,
                    BasinsMixin, DiagnosticsMixin):
     """Plotting facade bound to a run model instance (``m.plot``).
 
-    The 1D facade remains in ``siim1d.py``. Both inherit the same public
+    The 1D facade is ``profile1d.siim_plotter``. Both inherit the same public
     profile methods and share field metadata, visual styles and serial movie
     handling. The 1D limit-cycle and phase-portrait helpers are private
     research tools, outside the public plotting API.

@@ -931,3 +931,78 @@ def test_analytical_plots_share_the_model_plotters_colours():
     assert to_hex(axes[2].lines[0].get_color()) == COLORS['water_flux']
     assert axes[-1].get_xlabel() == 'Distance from divide (km)'
     plt.close('all')
+
+
+@pytest.mark.parametrize("xi", [0.0, 0.1, 0.25, 5.0 / 9.0])
+def test_coulomb_reference_thickness_solves_the_sliding_closure(xi):
+    """The coulomb thickness was one prefactor times a power law, true only at
+    phi = 1/2 (xi = 0): at xi 5/9 it peaked at 15 m where the closure on the
+    reference's own flux and slope gives 359 m. The slope here is differenced
+    from the surface, so nothing is shared with the evaluator."""
+    from siim.analytical import SteadyStateProfile
+    a = SteadyStateProfile({'sliding_law': 'coulomb', 'xi': xi})
+    assert a.glacier_flag == 2
+    x = np.linspace(1.2 * a.xo, 0.95 * a.Lt, 4001)
+    H = a.analytical_ice_thickness(x / a.Ld)
+    S = -np.gradient(a.analytical_z(x / a.Ld), x)
+    Q = (a.k_h * a.beta * (a.zo - a.zELA) * (1.0 - (x / a.Lt) ** a.k) * x ** a.d)
+    lam_tau = a.tau_c / (a.rho_g * a.g)
+    residual = H ** 3 * ((S / lam_tau) ** 3
+                         + a.cg * a.lambda_c * lam_tau ** 2 * S / Q)
+    np.testing.assert_allclose(residual[1:-1], 1.0, rtol=1e-3)
+    if xi == 0.0:                       # the closed form it replaces, exact here
+        v = x / a.Lt
+        pref = ((a.cs / lam_tau) ** 3 + a.cg * a.lambda_c * lam_tau ** 2
+                / (a.k_h * a.beta * a.lam * a.Go)) ** (-1.0 / 3.0)
+        np.testing.assert_allclose(
+            H, pref * a.Lt ** (0.5 * (1.0 + a.d) / 1.5)
+            * ((1.0 - v ** a.k) * v ** a.d) ** 0.5, rtol=1e-12)
+
+
+@pytest.mark.parametrize("left, right", [('reflecting', 'base_level'),
+                                         ('base_level', 'reflecting')])
+def test_ice_free_1d_run_converges_on_its_reference(left, right):
+    """The reference sat on max(x, xo) with its outlet at L while the model
+    drains x + xo, so refining the grid moved the two apart (52, 56 m)."""
+    from siim.siim1d import siim
+    rms = []
+    for dx in (100.0, 50.0):
+        m = siim({'zELA': 1e5, 'left_bc': left, 'right_bc': right, 'dx': dx,
+                  'T': 2e7, 'nt': 401, 'nt_out': 2, 'progress_bar': False})
+        m.run()
+        np.testing.assert_allclose(m.analytical._analytical_water_flux(),
+                                   m.Qf_out[:, -1], rtol=1e-12)
+        rms.append(m.rms_vs_analytical()[0])
+    assert rms[0] < 13.0 and rms[1] < 0.6 * rms[0]
+
+
+def test_two_sided_ice_free_run_converges_on_its_reference():
+    """Each flank's head node lies dx/2 from the divide with xo upstream of it.
+    With half of xo + dx the two-sided divide stood 500 m above the one-sided
+    model's and the reference's, at any resolution (72, 61 m rms)."""
+    from siim.siim1d import siim
+    rms = []
+    for dx in (100.0, 50.0):
+        m = siim({'zELA': 1e5, 'right_bc': 'base_level', 'dx': dx,
+                  'T': 2e7, 'nt': 401, 'nt_out': 2, 'progress_bar': False})
+        m.run()
+        assert m.xo_l == m.xo_r == m.xo + dx / 2
+        rms.append(m.rms_vs_analytical()[0])
+    assert rms[0] < 22.0 and rms[1] < 0.6 * rms[0]
+
+
+def test_divide_at_xo_moves_only_the_grid():
+    """divide_at_xo is the same solution read from xo to L + xo: a profile of
+    length L + xo with its divide node at 0, sampled past its head."""
+    from siim.analytical import SteadyStateProfile
+    L, xo = 5e4, 1e3
+    for law in ('power', 'coulomb'):
+        for two_sided in (False, True):
+            bcs = {'sliding_law': law, 'zELA': 800.0, 'xo': xo, 'left_bc': 'base_level',
+                   'right_bc': 'base_level' if two_sided else 'reflecting'}
+            a = SteadyStateProfile({**bcs, 'L': L, 'nx': 501, 'divide_at_xo': True})
+            b = SteadyStateProfile({**bcs, 'L': L + (2 if two_sided else 1) * xo})
+            np.testing.assert_allclose([a.Lt, a.zo, a.Ld], [b.Lt, b.zo, b.Ld], rtol=1e-10)
+            dist = np.abs(a.x - L / 2) if two_sided else a.x
+            np.testing.assert_allclose(a.surface, b.analytical_z((dist + xo) / b.Ld),
+                                       rtol=1e-9, atol=1e-6)

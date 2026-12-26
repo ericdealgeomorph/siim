@@ -58,7 +58,7 @@ class ProfileMixin(ProfileMethods):
     def _analytical_overlay(self, bistable):
         import warnings
         m = self.model
-        if m.analytical is None:                  # ce or Ko = 0: no steady state
+        if m.analytical is None:                  # the run has no steady state
             return None
         surface, bed = m.analytical._analytical_profiles()
         if surface is None or bed is None:

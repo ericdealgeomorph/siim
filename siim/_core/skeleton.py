@@ -18,7 +18,7 @@ from ..constants import (BL as _BL, FLOTATION_GATE as _FLOT_GATE,
                          S_FLOOR_BC as _S_FLOOR)
 from .solvers import _modeb_closure
 from .eroders import (_erode_modeb_sfr, _erode_modeb_dinf,
-                      _erode_modeb_sfr_subtrees, _erode_modeb_dinf_levels,
+                      _erode_modeb_sfr_subtrees,
                       _erode_modeb_eff, _erode_modeb_eff_levels,
                       _modeb_border_erosion)
 from .diffusion import _diffuse_H_2d
@@ -289,6 +289,36 @@ def _walk_modeb_sfr_subtrees(zb_flat, ice_flux, H_flat, law_code, Lg, rec, hcc,
                            rho_g_g, coulomb_clamp, warm_H)
 
 
+def flat_datum(bl, nn):
+    """A base level as the kernels' flat ``(nn,)`` field: the per-side field
+    itself, or a scalar (possibly a size-1 clock slice) broadcast."""
+    bl = np.asarray(bl, dtype=np.float64)
+    if bl.size == nn:
+        return np.ascontiguousarray(bl.ravel())
+    return np.full(nn, float(bl.ravel()[-1]))
+
+
+def last_finite(bl, bl_prev):
+    """The base level a fall is measured from after a step at ``bl``: ``bl``,
+    or ``bl_prev`` where ``bl`` is infinite (no water)."""
+    return np.where(np.isfinite(bl), bl, bl_prev)
+
+
+@numba.njit(cache=True)
+def _outlets_follow_bl(zb_flat, H_flat, rec, bl, bl_prev):
+    """A falling base level takes the coast down with it: each ice-free outlet
+    (``rec[i] == i``) whose bed stood at or below the last finite datum
+    ``bl_prev[i]`` and now stands above ``bl[i]`` moves to ``bl[i]``, IN PLACE,
+    before the erosion view is built, and the interior erodes to it as a
+    knickpoint. Without it the view's floor ``max(zb, bl)`` transmits a rise
+    alone. An outlet above ``bl_prev`` (a high edge) or under ice stays, and
+    all of them where ``bl`` is -inf (no water)."""
+    for i in range(zb_flat.shape[0]):
+        if (rec[i] == i and H_flat[i] <= 0.0
+                and -np.inf < bl[i] < zb_flat[i] <= bl_prev[i]):
+            zb_flat[i] = bl[i]
+
+
 @numba.njit(cache=True)
 def _glac_fast_solve_modeB_sfr(zb_flat, ice_flux, water_flux,
                                H_flat, surface_out,
@@ -297,8 +327,8 @@ def _glac_fast_solve_modeB_sfr(zb_flat, ice_flux, water_flux,
                                ny, nx, dx_cell, dy_cell, border_bed_uplift,
                                bl=_BL, gate=_FLOT_GATE, ramp=_FLOT_RAMP,
                                wrap_y=False, wrap_x=False,
-                               parallel_erode=False, hc_cell=None, toe_c=None,
-                               warm_H=False, subtree_target=0):
+                               parallel_erode=False, hc_cell=None,
+                               warm_H=False, subtree_target=0, bl_prev=None):
     """SFR + mode B (zb-tracking joint walk + lake-fill), law-agnostic skeleton.
 
     One ``@njit(cache=True)`` kernel for all three sliding laws; the per-law
@@ -355,6 +385,9 @@ def _glac_fast_solve_modeB_sfr(zb_flat, ice_flux, water_flux,
         flat ``(nn,)`` array carries each base-level BORDER node's own side
         datum (per-side ``bl``), and every interior node then inherits the
         datum of the outlet its basin drains to (step 0a).
+    bl_prev : ndarray, optional
+        Flat ``(nn,)``: the last finite ``bl`` at the border nodes, for
+        :func:`_outlets_follow_bl`. None = base level is not falling.
     gate : bool
         Waterline-flotation gate (default constants.FLOTATION_GATE = True):
         the rho_i = rho_w effective-pressure law. Interior: scales the erosion
@@ -375,11 +408,6 @@ def _glac_fast_solve_modeB_sfr(zb_flat, ice_flux, water_flux,
         BIT-FOR-BIT with the serial walk and eroder at any thread count
         (disjoint writes, identical per-node arithmetic; pinned by
         test_parallel_erode). Default False.
-    toe_c : ndarray or None
-        EXPERIMENTAL 2D toe slope correction: the per-node factor on the
-        glacial slope (``siim._core.step.toe_slope_factor``, always positive).
-        The joint walk and the eroders read ``lengths / toe_c``; the border
-        budget (step 5b) keeps the raw lengths. None = today's kernel.
     warm_H : bool
         Warm starts (the model's ``warm_start``): each joint-walk closure
         starts from the cell's incoming H, and the Coulomb erosion Newton's
@@ -404,11 +432,6 @@ def _glac_fast_solve_modeB_sfr(zb_flat, ice_flux, water_flux,
         hcc = np.full(nn, hc_over_H)
     else:
         hcc = hc_cell
-    # the glacial edge lengths (the 2D toe slope correction; raw when off)
-    if toe_c is None:
-        Lg = lengths
-    else:
-        Lg = lengths / toe_c
 
     # --- 0a. Per-node water datum: ``bl`` carries each base-level BORDER
     # node's own side datum (a scalar broadcasts to the uniform field, so the
@@ -450,12 +473,12 @@ def _glac_fast_solve_modeB_sfr(zb_flat, ice_flux, water_flux,
     for _pass in range(n_pass):
         if parallel_erode:
             _walk_modeb_sfr_subtrees(
-                zb_flat, ice_flux, H_flat, law_code, Lg, rec, hcc,
+                zb_flat, ice_flux, H_flat, law_code, lengths, rec, hcc,
                 cg, lambda_p, lambda_c, tau_c, rho_g_g, coulomb_clamp, warm_H,
                 trunk, n_trunk, sub_nodes, bin_off, n_bins)
         else:
             for inode in stack:
-                _walk_node_sfr(inode, zb_flat, ice_flux, H_flat, law_code, Lg,
+                _walk_node_sfr(inode, zb_flat, ice_flux, H_flat, law_code, lengths,
                                rec, hcc, cg, lambda_p, lambda_c, tau_c,
                                rho_g_g, coulomb_clamp, warm_H)
         if any_icy_border:
@@ -482,6 +505,9 @@ def _glac_fast_solve_modeB_sfr(zb_flat, ice_flux, water_flux,
         if ice_flux[i] <= 0.0 or H_flat[i] < 0.0 or H_flat[i] != H_flat[i]:
             H_flat[i] = 0.0
 
+    if bl_prev is not None:
+        _outlets_follow_bl(zb_flat, H_flat, rec, bl_node, bl_prev)
+
     # --- 3. Build z' = zb + hcc*H and lake-fill in place via stack walk.
     # An ICE-FREE border presents the WATER LINE max(.., bl) BEFORE the fill
     # (rho_i = rho_w: a still-water border below the datum is open water), so
@@ -506,14 +532,14 @@ def _glac_fast_solve_modeB_sfr(zb_flat, ice_flux, water_flux,
                                   ice_flux, H_flat,
                                   Ko, Co, ce, n, nu, m, mu, cg, alpha_g,
                                   lambda_p, lambda_c, tau_c, coulomb_clamp,
-                                  rho_g_g, dt, Lg, rec, trunk, n_trunk,
+                                  rho_g_g, dt, lengths, rec, trunk, n_trunk,
                                   sub_nodes, bin_off, n_bins, warm_H=warm_H)
     else:
         _erode_modeb_sfr(law_code, z_filled, z_pre, water_flux, ice_flux,
                          H_flat,
                          Ko, Co, ce, n, nu, m, mu, cg, alpha_g, lambda_p,
                          lambda_c, tau_c, coulomb_clamp, rho_g_g,
-                         dt, Lg, stack, rec, warm_H=warm_H)
+                         dt, lengths, stack, rec, warm_H=warm_H)
 
     # --- 5. Erosion delta to zb (delta ≈ 0 inside lakes; carves persist).
     # Flotation gate: scale the glacial-erosion delta at an icy interior cell by
@@ -637,8 +663,8 @@ def _glac_fast_solve_modeB_dinf(zb_flat, ice_flux, water_flux, H_flat,
                                 border_bed_uplift, wrap_y, wrap_x,
                                 bl=_BL, gate=_FLOT_GATE, ramp=_FLOT_RAMP,
                                 parallel_erode=False, slope_normalise=False,
-                                hc_cell=None, toe_c=None, warm_H=False,
-                                erode_min=0):
+                                hc_cell=None, warm_H=False, erode_min=0,
+                                bl_prev=None):
     """D-inf + mode B, law-agnostic skeleton.
 
     The D-inf twin of :func:`_glac_fast_solve_modeB_sfr` and the routing twin of
@@ -664,7 +690,8 @@ def _glac_fast_solve_modeB_dinf(zb_flat, ice_flux, water_flux, H_flat,
     resolved to the interior by the dominant-receiver basin-outlet walk (see
     the SFR twin).
     ``parallel_erode``: level-scheduled parallel erosion step,
-    bit-for-bit with the serial eroder (see the SFR twin). Default False.
+    bit-for-bit with the serial eroder (see the SFR twin); it acts under
+    ``slope_normalise`` only. Default False.
     ``erode_min``: the effective-receiver eroder runs a level of fewer nodes
     serially (0, the default: every level in parallel); scheduling only,
     results do not depend on it. run_modeB_kernel passes the
@@ -688,13 +715,6 @@ def _glac_fast_solve_modeB_dinf(zb_flat, ice_flux, water_flux, H_flat,
     by :data:`siim._core.router.SLOPE_NORMALISED_ROUTERS`: on by default for
     every multi-receiver router (D-inf since 2026-09-05, and MFD), off for SFR,
     where gamma == 1 identically. See ``constants.MFD_GAMMA_FLOOR``.
-
-    ``toe_c`` (EXPERIMENTAL 2D toe slope correction; ``(n, k)`` like
-    ``lengths``): the per-edge factor on the glacial slope
-    (``siim._core.step.toe_slope_factor``, always positive), applied after the
-    gamma scaling as ``lengths_s / toe_c``, so the closure and every eroder
-    read it; the step-5b border budget keeps the raw lengths. None = today's
-    kernel.
 
     ``warm_H``: the solver warm starts of the SFR twin (default False = cold;
     the non-normalised D-inf eroders always run cold).
@@ -720,8 +740,6 @@ def _glac_fast_solve_modeB_dinf(zb_flat, ice_flux, water_flux, H_flat,
                                          wrap_y, wrap_x)
     else:
         lengths_s = lengths
-    if toe_c is not None:
-        lengths_s = lengths_s / toe_c
 
     # --- 0a. Per-node water datum (see the SFR twin): border nodes carry their
     # own side's datum, interior nodes inherit their basin OUTLET's. The D-inf
@@ -807,37 +825,32 @@ def _glac_fast_solve_modeB_dinf(zb_flat, ice_flux, water_flux, H_flat,
         if ice_flux[i] <= 0.0 or H_flat[i] < 0.0 or H_flat[i] != H_flat[i]:
             H_flat[i] = 0.0
 
+    if bl_prev is not None:
+        _outlets_follow_bl(zb_flat, H_flat, receivers[:, 0], bl_node, bl_prev)
+
     # --- 3. filled erosion view ---
     z_filled = _dinf_modeB_filled_view(zb_flat, H_flat, receivers, hcc,
                                        ny, nx, wrap_y, wrap_x, bl_node)
     z_pre = z_filled.copy()
 
-    # --- 4. erode the filled view in place (per-law dispatch; serial walk, or
+    # --- 4. erode the filled view in place (per-law dispatch). Under
+    # slope_normalise the EFFECTIVE-RECEIVER eroders run (serial walk, or
     # level-scheduled parallel under the parallel_erode toggle — bit-for-bit
-    # twins). Under slope_normalise the EFFECTIVE-RECEIVER eroders run instead:
+    # twins):
     # the same single (Z̄, L̄_eff) the closure reduced to one step earlier, so
     # thickness and erosion see the same normalised slope (scaled lengths alone
     # would only be exact at residual exponent 1; see the eroders block
-    # comment). ---
-    if parallel_erode:
+    # comment). Without it the per-receiver eroders run, serially always. ---
+    if slope_normalise and parallel_erode:
         order, offsets, nlev = _levels_dinf(stack, nb_receivers, receivers)
-        if slope_normalise:
-            _erode_modeb_eff_levels(law_code, z_filled, z_pre, water_flux,
-                                    ice_flux, H_flat,
-                                    Ko, Co, ce, n, nu, m, mu, cg, alpha_g,
-                                    lambda_p, lambda_c, tau_c, coulomb_clamp,
-                                    rho_g_g, dt,
-                                    nb_receivers, receivers, weights, lengths_s,
-                                    order, offsets, nlev, erode_min,
-                                    warm_H=warm_H)
-        else:
-            _erode_modeb_dinf_levels(law_code, z_filled, z_pre, water_flux,
-                                     ice_flux, H_flat,
-                                     Ko, Co, ce, n, nu, m, mu, cg, alpha_g,
-                                     lambda_p, lambda_c, tau_c, coulomb_clamp,
-                                     rho_g_g, dt,
-                                     nb_receivers, receivers, weights, lengths_s,
-                                     order, offsets, nlev)
+        _erode_modeb_eff_levels(law_code, z_filled, z_pre, water_flux,
+                                ice_flux, H_flat,
+                                Ko, Co, ce, n, nu, m, mu, cg, alpha_g,
+                                lambda_p, lambda_c, tau_c, coulomb_clamp,
+                                rho_g_g, dt,
+                                nb_receivers, receivers, weights, lengths_s,
+                                order, offsets, nlev, erode_min,
+                                warm_H=warm_H)
     elif slope_normalise:
         _erode_modeb_eff(law_code, z_filled, z_pre, water_flux, ice_flux,
                          H_flat,

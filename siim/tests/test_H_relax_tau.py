@@ -168,15 +168,17 @@ def test_diag_walk_implicit_relaxation_residual(law_code, lam_c):
 
 
 @pytest.mark.pin
+@pytest.mark.slow
 @pytest.mark.parametrize("name, extra", [
     ("HG1", {}),
-    ("HG2_width_matched", dict(alpha_g=6.5, Lambda_c=33.9)),
+    # its terminus overshoots one cell and comes back at 5 to 6 Myr, so the last quarter needs the longer run
+    ("HG2_width_matched", dict(alpha_g=6.5, Lambda_c=33.9, T=12e6, nt=24000)),
     ("HG1_high_bare_IC", dict(initial_topography=2200.0 * np.linspace(0.0, 1.0, 501) ** 2)),
 ])
 def test_scale_coulomb_hg_benchmarks_settle_to_mode_a(name, extra):
     """Tuned V4 HG scale-coulomb (xi=5/9, ell=2) setups explode into a multi-km
-    dome in stock mode B; with H_relax_tau='auto' they converge monotonically to
-    the exact Mode-A steady state."""
+    dome in stock mode B; with H_relax_tau='auto' they settle to the exact
+    Mode-A steady state."""
     cfg = dict(HG1_CFG, **extra)
     mA = siim1d(dict(cfg, mode='A'))
     mA.run()

@@ -368,9 +368,6 @@ def test_carve_width_integration():
         'initial_max_elevation': 800,
         'mode': 'B', 'progress_bar': False,
         'carve_width': True, 'widening_rate': 0.0,
-        # Isolate the carve from the mode-C standard: the carve-on / carve-off
-        # twins below differ ONLY in carve_width.
-        'trunk_surface': False,
     }
     m = siim2d.siim(params)
     m.run()

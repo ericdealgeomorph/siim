@@ -27,7 +27,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from siim.siim2d import siim as siim2d
-from siim.plotting._render import _priority_flood
+from siim.plotting._render import _lake_fill
 from siim.plotting.landscape import _frozen_scale_kwargs
 import pytest
 
@@ -707,9 +707,9 @@ def test_lakes_field_renders_and_floods_the_true_surface(_basin_model):
     assert zb[15, 15] < 350.0, "test setup: the basin did not survive the run"
     # oversample=1 -> the subgrid IS the native grid, so the rendered composite
     # is this bed and its lake mask can be recomputed here exactly.
-    true_lake = (_priority_flood(zb) - zb) > 0.5
+    true_lake = (_lake_fill(zb, m.boundary_status) - zb) > 0.5
     zs = gaussian_filter(zb, sigma=1.0)                  # sigma_cells = oversample
-    smooth_lake = (_priority_flood(zs) - zs) > 0.5
+    smooth_lake = (_lake_fill(zs, m.boundary_status) - zs) > 0.5
     assert true_lake.any(), "test setup: no lake on the true bed"
     assert smooth_lake.sum() != true_lake.sum(), \
         "test setup: smoothing does not change the flood here"
